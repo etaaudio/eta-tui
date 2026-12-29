@@ -29,9 +29,13 @@ jobs:
       - uses: ./.github/actions/blood
       - name: Build
         shell: bash
+        env:
+          PYTHONUTF8: "1"
         run: python bench/bench.py build "$RUNNER_TEMP/bench"
       - name: Measure
         shell: bash
+        env:
+          PYTHONUTF8: "1"
         run: python bench/bench.py run "$RUNNER_TEMP/bench" "$RUNNER_TEMP/bench/results.json"
       - uses: actions/upload-artifact@v4
         if: always()

@@ -32,7 +32,7 @@ if not WIN:
 
 def sh(cmd, cwd, **env):
     t = time.perf_counter()
-    r = subprocess.run(cmd, cwd=cwd, env={**os.environ, **env}, capture_output=True, text=True)
+    r = subprocess.run(cmd, cwd=cwd, env={**os.environ, **env}, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if r.returncode:
         sys.exit(f"{' '.join(cmd)}\n{r.stdout}{r.stderr}")
     return time.perf_counter() - t
@@ -40,15 +40,15 @@ def sh(cmd, cwd, **env):
 
 def try_sh(cmd, cwd, **env):
     t = time.perf_counter()
-    r = subprocess.run(cmd, cwd=cwd, env={**os.environ, **env}, capture_output=True, text=True)
+    r = subprocess.run(cmd, cwd=cwd, env={**os.environ, **env}, capture_output=True, text=True, encoding="utf-8", errors="replace")
     return time.perf_counter() - t, r
 
 
 def edit(path, old, new):
-    text = open(path).read()
+    text = open(path, encoding="utf-8").read()
     if text.count(old) != 1:
         sys.exit(f"{path}: expected one {old!r}, found {text.count(old)}")
-    open(path, "w").write(text.replace(old, new))
+    open(path, "w", encoding="utf-8").write(text.replace(old, new))
 
 
 def built(path):
@@ -84,7 +84,7 @@ def build(out, rounds):
     _, warm = try_sh(["blood", "build", "-o", f"{out}/warm"], blood, BLOOD_CACHE_DIR=f"{out}/bc", BLOOD_PKG_CACHE=f"{out}/pkgs")
     if warm.returncode:
         log = f"{warm.stdout}{warm.stderr}"
-        open(f"{out}/blood-build.log", "w").write(log)
+        open(f"{out}/blood-build.log", "w", encoding="utf-8").write(log)
         if not WIN:
             sys.exit(f"blood build -o {out}/warm\n{log}")
         blood_ok = False
@@ -134,7 +134,7 @@ def build(out, rounds):
     if blood_ok:
         edit(f"{blood}/app.blood", "pub const POLL_NS: u64 = 200_000_000", f"pub const POLL_NS: u64 = {FAST_MS}_000_000")
     both("-fast")
-    json.dump(times, open(f"{out}/build.json", "w"))
+    json.dump(times, open(f"{out}/build.json", "w", encoding="utf-8"))
     print(json.dumps({k: spread(v) for k, v in times.items() if v}, indent=1))
 
 
@@ -473,13 +473,13 @@ def run(d, out, scale):
         sys.exit(f"no binaries in {d}")
     cpu = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True).stdout.strip() if MAC else platform.processor()
     load = None if WIN else os.getloadavg()
-    blood_ver = subprocess.run(["blood", "--version"], capture_output=True, text=True)
+    blood_ver = subprocess.run(["blood", "--version"], capture_output=True, text=True, encoding="utf-8", errors="replace")
     info = {"system": platform.platform(), "machine": platform.machine(), "cpu": cpu, "cores": os.cpu_count(), "load before": load,
-            "rustc": subprocess.run(["rustc", "--version"], capture_output=True, text=True).stdout.strip(),
+            "rustc": subprocess.run(["rustc", "--version"], capture_output=True, text=True, encoding="utf-8", errors="replace").stdout.strip(),
             "blood": (blood_ver.stdout or blood_ver.stderr).strip(), "sides": sides, "rust overflow checks": "on"}
     err = f"{d}/blood-build.log"
     if os.path.exists(err):
-        info["blood build"] = open(err).read()
+        info["blood build"] = open(err, encoding="utf-8").read()
     say(info)
 
     m = Mock("--role", "sender", "--freeze", "75")
@@ -500,8 +500,8 @@ def run(d, out, scale):
     raw["idle"] = alternate(pair, rounds(5), lambda s: measure_idle(binary(d, s), 10))
     info["load after"] = None if WIN else os.getloadavg()
     result = {"info": info, "size": {s: os.path.getsize(binary(d, s)) for s in sides}, **{k: table(v) for k, v in raw.items()}}
-    result["build s"] = {k: spread(v) for k, v in json.load(open(f"{d}/build.json")).items() if v}
-    json.dump({"result": result, "raw": raw}, open(out, "w"), indent=1)
+    result["build s"] = {k: spread(v) for k, v in json.load(open(f"{d}/build.json", encoding="utf-8")).items() if v}
+    json.dump({"result": result, "raw": raw}, open(out, "w", encoding="utf-8"), indent=1)
     say("done; [median, lowest, highest, runs]")
     for k, v in result.items():
         print(f"RESULT {json.dumps({k: v})}")
