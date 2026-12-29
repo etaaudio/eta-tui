@@ -8,8 +8,9 @@ usage: python3 bench/bench.py build <dir> [rounds]         build every variant i
 Variants: `rust` and `blood` are the shipped builds. `rust-lto` and `blood-lto` turn on what each compiler still offers.
 A `-fast` binary asks for the status every 5 ms, not every 200 ms: one constant, changed in a copy of the source.
 Sides alternate, run by run. A run that drew too few updates, or showed an error screen, stops the benchmark.
+On Windows the Blood build is tried first. If the compiler rejects the port, the run records that error and measures Rust.
 """
-import ctypes, fcntl, json, os, platform, pty, re, select, shutil, signal, statistics, struct, subprocess, sys, tempfile, termios, threading, time
+import ctypes, json, os, platform, re, shutil, signal, statistics, subprocess, sys, tempfile, threading, time
 
 # Crossterm reads NO_COLOR once. With it set, ratatui writes CSI ; m after bold, which resets the attribute.
 os.environ.pop("NO_COLOR", None)
@@ -17,9 +18,14 @@ os.environ.pop("FORCE_COLOR", None)
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MAC = sys.platform == "darwin"
+WIN = sys.platform == "win32"
+EXE = ".exe" if WIN else ""
 SIDES = ["rust", "blood", "rust-lto", "blood-lto"]
 FAST_MS = 5
 COLS, ROWS = 110, 30
+
+if not WIN:
+    import fcntl, pty, select, struct, termios
 
 
 # Building
@@ -32,11 +38,25 @@ def sh(cmd, cwd, **env):
     return time.perf_counter() - t
 
 
+def try_sh(cmd, cwd, **env):
+    t = time.perf_counter()
+    r = subprocess.run(cmd, cwd=cwd, env={**os.environ, **env}, capture_output=True, text=True)
+    return time.perf_counter() - t, r
+
+
 def edit(path, old, new):
     text = open(path).read()
     if text.count(old) != 1:
         sys.exit(f"{path}: expected one {old!r}, found {text.count(old)}")
     open(path, "w").write(text.replace(old, new))
+
+
+def built(path):
+    if os.path.exists(path):
+        return path
+    if WIN and os.path.exists(path + ".exe"):
+        return path + ".exe"
+    sys.exit(f"missing {path}")
 
 
 RUST_LTO = {"CARGO_PROFILE_RELEASE_LTO": "fat", "CARGO_PROFILE_RELEASE_CODEGEN_UNITS": "1", "CARGO_PROFILE_RELEASE_PANIC": "abort"}
@@ -50,6 +70,7 @@ def build(out, rounds):
     for side in ("rust", "blood"):
         shutil.copytree(f"{HERE}/{side}", f"{src}/{side}", ignore=shutil.ignore_patterns("target", ".blood*"))
     rust, blood = f"{src}/rust", f"{src}/blood"
+    rust_bin = f"eta-tui{EXE}"
 
     def cargo(target, **env):
         return sh(["cargo", "build", "--release", "--offline", "--quiet"], rust, CARGO_TARGET_DIR=target, **env)
@@ -59,44 +80,62 @@ def build(out, rounds):
 
     times = {k: [] for k in ("rust cold", "blood cold", "rust edit", "blood edit")}
     sh(["cargo", "fetch", "--quiet"], rust)
-    bloodc(f"{out}/warm", f"{out}/bc")   # downloads are not timed
+    blood_ok = True
+    _, warm = try_sh(["blood", "build", "-o", f"{out}/warm"], blood, BLOOD_CACHE_DIR=f"{out}/bc", BLOOD_PKG_CACHE=f"{out}/pkgs")
+    if warm.returncode:
+        log = f"{warm.stdout}{warm.stderr}"
+        open(f"{out}/blood-build.log", "w").write(log)
+        if not WIN:
+            sys.exit(f"blood build -o {out}/warm\n{log}")
+        blood_ok = False
+        print(log, flush=True)
     for i in range(rounds):
         for d in (f"{out}/rt", f"{out}/bc"):
             shutil.rmtree(d, ignore_errors=True)
         times["rust cold"].append(cargo(f"{out}/rt"))
-        times["blood cold"].append(bloodc(f"{out}/blood", f"{out}/bc"))
+        if blood_ok:
+            times["blood cold"].append(bloodc(f"{out}/blood", f"{out}/bc"))
     for i in range(rounds):   # one changed string
-        for f in (f"{rust}/src/main.rs", f"{blood}/view.blood"):
+        files = [f"{rust}/src/main.rs"] + ([f"{blood}/view.blood"] if blood_ok else [])
+        for f in files:
             edit(f, f"Retrying{'!' * i}.", f"Retrying{'!' * (i + 1)}.")
         times["rust edit"].append(cargo(f"{out}/rt"))
-        times["blood edit"].append(bloodc(f"{out}/edited", f"{out}/bc"))
-        for exe in (f"{out}/edited", f"{out}/rt/release/eta-tui"):
+        if blood_ok:
+            times["blood edit"].append(bloodc(f"{out}/edited", f"{out}/bc"))
+        checks = [f"{out}/rt/release/{rust_bin}"] + ([built(f"{out}/edited")] if blood_ok else [])
+        for exe in checks:
             assert f"Retrying{'!' * (i + 1)}.".encode() in open(exe, "rb").read(), "the edit is not in the build"
-    for f in (f"{rust}/src/main.rs", f"{blood}/view.blood"):
+    for f in files:
         edit(f, f"Retrying{'!' * rounds}.", "Retrying.")
 
     # The rest isn't timed.
     def rust_builds(suffix):
         cargo(f"{out}/rt")
-        shutil.copy(f"{out}/rt/release/eta-tui", f"{out}/rust{suffix}")
+        shutil.copy(f"{out}/rt/release/{rust_bin}", f"{out}/rust{suffix}{EXE}")
         cargo(f"{out}/rl", **RUST_LTO)
-        shutil.copy(f"{out}/rl/release/eta-tui", f"{out}/rust-lto{suffix}")
+        shutil.copy(f"{out}/rl/release/{rust_bin}", f"{out}/rust-lto{suffix}{EXE}")
 
     def blood_builds(suffix):
         bloodc(f"{out}/blood{suffix}", f"{out}/bc")
         bloodc(f"{out}/blood-lto{suffix}", f"{out}/bc", "--lto", "thin")
+        for name in (f"blood{suffix}", f"blood-lto{suffix}"):
+            src_exe = built(f"{out}/{name}")
+            if src_exe != f"{out}/{name}{EXE}":
+                shutil.copy(src_exe, f"{out}/{name}{EXE}")
 
     def both(suffix):
         rust_builds(suffix)
-        blood_builds(suffix)
+        if blood_ok:
+            blood_builds(suffix)
 
     both("")
 
     edit(f"{rust}/src/main.rs", "const POLL: Duration = Duration::from_millis(200);", f"const POLL: Duration = Duration::from_millis({FAST_MS});")
-    edit(f"{blood}/app.blood", "pub const POLL_NS: u64 = 200_000_000", f"pub const POLL_NS: u64 = {FAST_MS}_000_000")
+    if blood_ok:
+        edit(f"{blood}/app.blood", "pub const POLL_NS: u64 = 200_000_000", f"pub const POLL_NS: u64 = {FAST_MS}_000_000")
     both("-fast")
     json.dump(times, open(f"{out}/build.json", "w"))
-    print(json.dumps({k: spread(v) for k, v in times.items()}, indent=1))
+    print(json.dumps({k: spread(v) for k, v in times.items() if v}, indent=1))
 
 
 # What the kernel counted for a process: CPU ns, resident bytes, footprint, instructions, idle wakeups
@@ -113,6 +152,42 @@ if MAC:
         if libc.proc_pid_rusage(pid, 4, ctypes.byref(i)):
             raise ProcessLookupError(pid)
         return {"cpu": (i.v[0] + i.v[1]) * tb[0] // tb[1], "sys": i.v[1] * tb[0] // tb[1], "rss": i.v[6], "footprint": i.v[7], "instructions": i.v[29], "wakeups": i.v[2] + i.v[3]}
+elif WIN:
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    psapi = ctypes.WinDLL("psapi", use_last_error=True)
+
+    class FILETIME(ctypes.Structure):
+        _fields_ = [("low", ctypes.c_uint32), ("high", ctypes.c_uint32)]
+
+    class PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+        _fields_ = [("cb", ctypes.c_uint32), ("PageFaultCount", ctypes.c_uint32),
+                    ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t)]
+
+    def filetime_ns(ft):
+        return ((ft.high << 32) | ft.low) * 100
+
+    def usage_handle(handle):
+        create, exit_, kernel, user = FILETIME(), FILETIME(), FILETIME(), FILETIME()
+        if not kernel32.GetProcessTimes(handle, ctypes.byref(create), ctypes.byref(exit_), ctypes.byref(kernel), ctypes.byref(user)):
+            raise OSError(ctypes.get_last_error(), "GetProcessTimes")
+        mem = PROCESS_MEMORY_COUNTERS()
+        mem.cb = ctypes.sizeof(mem)
+        if not psapi.GetProcessMemoryInfo(handle, ctypes.byref(mem), mem.cb):
+            raise OSError(ctypes.get_last_error(), "GetProcessMemoryInfo")
+        sys_ns = filetime_ns(kernel)
+        return {"cpu": sys_ns + filetime_ns(user), "sys": sys_ns, "rss": mem.WorkingSetSize, "footprint": 0, "instructions": 0, "wakeups": 0}
+
+    def usage(pid):
+        handle = kernel32.OpenProcess(0x0410, False, pid)  # PROCESS_QUERY_INFORMATION | PROCESS_VM_READ
+        if not handle:
+            raise ProcessLookupError(pid)
+        try:
+            return usage_handle(handle)
+        finally:
+            kernel32.CloseHandle(handle)
 else:
     def usage(pid):
         rss = int(open(f"/proc/{pid}/statm").read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
@@ -124,18 +199,23 @@ else:
 
 class Mock:
     def __init__(self, *args):
-        self.dir = tempfile.mkdtemp(prefix="eta-", dir="/tmp")
+        self.dir = tempfile.mkdtemp(prefix="eta-", dir=None if WIN else "/tmp")
         self.path = f"{self.dir}/s"
-        self.p = subprocess.Popen([sys.executable, f"{HERE}/mock_status.py", "--stamps", f"{self.dir}/stamps", *args, self.path], stdout=subprocess.DEVNULL)
+        self.stamps = f"{self.dir}/stamps"
+        open(self.stamps, "w").close()
+        self.p = subprocess.Popen([sys.executable, f"{HERE}/mock_status.py", "--stamps", self.stamps, *args, self.path], stdout=subprocess.DEVNULL)
         while not os.path.exists(self.path):
             time.sleep(0.01)
         time.sleep(0.05)
 
     def stop(self):
         """The time of every status reply, in ns."""
-        self.p.send_signal(signal.SIGTERM)
+        if WIN:
+            self.p.kill()
+        else:
+            self.p.send_signal(signal.SIGTERM)
         self.p.wait()
-        stamps = [int(x) for x in open(f"{self.dir}/stamps")]
+        stamps = [int(x) for x in open(self.stamps) if x.strip()]
         shutil.rmtree(self.dir)
         return stamps
 
@@ -145,16 +225,90 @@ class Shown:
 
     def __init__(self, exe, sock):
         self.reads = []
-        master, slave = pty.openpty()
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
-        self.fd = master
         self.start = time.monotonic_ns()
-        self.p = subprocess.Popen([exe, "--socket", sock], stdin=slave, stdout=slave, stderr=slave, start_new_session=True, env={**os.environ, "TERM": "xterm-256color"})
-        os.close(slave)
+        if WIN:
+            self.open_conpty(exe, sock)
+        else:
+            master, slave = pty.openpty()
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
+            self.fd = master
+            self.p = subprocess.Popen([exe, "--socket", sock], stdin=slave, stdout=slave, stderr=slave, start_new_session=True, env={**os.environ, "TERM": "xterm-256color"})
+            os.close(slave)
         self.reader = threading.Thread(target=self.read, daemon=True)
         self.reader.start()
 
+    def open_conpty(self, exe, sock):
+        from ctypes import wintypes
+
+        class COORD(ctypes.Structure):
+            _fields_ = [("X", ctypes.c_short), ("Y", ctypes.c_short)]
+
+        class SECURITY_ATTRIBUTES(ctypes.Structure):
+            _fields_ = [("nLength", wintypes.DWORD), ("lpSecurityDescriptor", ctypes.c_void_p), ("bInheritHandle", wintypes.BOOL)]
+
+        kernel32.CreatePipe.argtypes = [ctypes.POINTER(wintypes.HANDLE), ctypes.POINTER(wintypes.HANDLE), ctypes.POINTER(SECURITY_ATTRIBUTES), wintypes.DWORD]
+        kernel32.CreatePseudoConsole.argtypes = [COORD, wintypes.HANDLE, wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+        kernel32.CreatePseudoConsole.restype = ctypes.HRESULT
+        sa = SECURITY_ATTRIBUTES(ctypes.sizeof(SECURITY_ATTRIBUTES), None, True)
+        in_r, in_w, out_r, out_w = wintypes.HANDLE(), wintypes.HANDLE(), wintypes.HANDLE(), wintypes.HANDLE()
+        if not kernel32.CreatePipe(ctypes.byref(in_r), ctypes.byref(in_w), ctypes.byref(sa), 0):
+            sys.exit("CreatePipe input failed")
+        if not kernel32.CreatePipe(ctypes.byref(out_r), ctypes.byref(out_w), ctypes.byref(sa), 0):
+            sys.exit("CreatePipe output failed")
+        kernel32.SetHandleInformation(in_w, 1, 0)
+        kernel32.SetHandleInformation(out_r, 1, 0)
+        self.hout = out_r
+        self.hin = in_w
+        self.hpc = wintypes.HANDLE()
+        hr = kernel32.CreatePseudoConsole(COORD(COLS, ROWS), in_r, out_w, 0, ctypes.byref(self.hpc))
+        kernel32.CloseHandle(in_r)
+        kernel32.CloseHandle(out_w)
+        if hr:
+            sys.exit(f"CreatePseudoConsole failed: {hr}")
+
+        class STARTUPINFOW(ctypes.Structure):
+            _fields_ = [("cb", wintypes.DWORD), ("lpReserved", wintypes.LPWSTR), ("lpDesktop", wintypes.LPWSTR),
+                        ("lpTitle", wintypes.LPWSTR), ("dwX", wintypes.DWORD), ("dwY", wintypes.DWORD),
+                        ("dwXSize", wintypes.DWORD), ("dwYSize", wintypes.DWORD), ("dwXCountChars", wintypes.DWORD),
+                        ("dwYCountChars", wintypes.DWORD), ("dwFillAttribute", wintypes.DWORD), ("dwFlags", wintypes.DWORD),
+                        ("wShowWindow", wintypes.WORD), ("cbReserved2", wintypes.WORD), ("lpReserved2", ctypes.c_void_p),
+                        ("hStdInput", wintypes.HANDLE), ("hStdOutput", wintypes.HANDLE), ("hStdError", wintypes.HANDLE)]
+
+        class STARTUPINFOEXW(ctypes.Structure):
+            _fields_ = [("StartupInfo", STARTUPINFOW), ("lpAttributeList", ctypes.c_void_p)]
+
+        class PROCESS_INFORMATION(ctypes.Structure):
+            _fields_ = [("hProcess", wintypes.HANDLE), ("hThread", wintypes.HANDLE),
+                        ("dwProcessId", wintypes.DWORD), ("dwThreadId", wintypes.DWORD)]
+
+        si = STARTUPINFOEXW()
+        si.StartupInfo.cb = ctypes.sizeof(STARTUPINFOEXW)
+        attr_size = ctypes.c_size_t(0)
+        kernel32.InitializeProcThreadAttributeList(None, 1, 0, ctypes.byref(attr_size))
+        buf = (ctypes.c_byte * attr_size.value)()
+        si.lpAttributeList = ctypes.cast(buf, ctypes.c_void_p)
+        if not kernel32.InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, ctypes.byref(attr_size)):
+            sys.exit("InitializeProcThreadAttributeList failed")
+        kernel32.UpdateProcThreadAttribute.argtypes = [ctypes.c_void_p, wintypes.DWORD, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p]
+        if not kernel32.UpdateProcThreadAttribute(si.lpAttributeList, 0, 0x00020016, self.hpc, ctypes.sizeof(wintypes.HANDLE), None, None):
+            sys.exit("UpdateProcThreadAttribute failed")
+        pi = PROCESS_INFORMATION()
+        cmd = ctypes.create_unicode_buffer(f'"{exe}" --socket "{sock}"')
+        if not kernel32.CreateProcessW(None, cmd, None, None, False, 0x00080000, None, None, ctypes.byref(si), ctypes.byref(pi)):
+            sys.exit(f"CreateProcessW failed: {ctypes.get_last_error()}")
+        kernel32.CloseHandle(pi.hThread)
+        self.handle = pi.hProcess
+        self.p = type("P", (), {"pid": pi.dwProcessId, "returncode": None})()
+        self._attr = buf
+        self._si = si
+
     def read(self):
+        if WIN:
+            buf = ctypes.create_string_buffer(65536)
+            n = ctypes.c_uint32()
+            while kernel32.ReadFile(self.hout, buf, 65536, ctypes.byref(n), None) and n.value:
+                self.reads.append((time.monotonic_ns(), buf.raw[:n.value]))
+            return
         while True:
             try:
                 b = os.read(self.fd, 65536)
@@ -165,9 +319,24 @@ class Shown:
             self.reads.append((time.monotonic_ns(), b))
 
     def quit(self):
-        os.write(self.fd, b"q")
-        if self.p.wait(5):
-            sys.exit(f"exit code {self.p.returncode}")
+        if WIN:
+            written = ctypes.c_uint32()
+            kernel32.WriteFile(self.hin, b"q", 1, ctypes.byref(written), None)
+            kernel32.WaitForSingleObject(self.handle, 5000)
+            code = ctypes.c_uint32()
+            kernel32.GetExitCodeProcess(self.handle, ctypes.byref(code))
+            self.p.returncode = code.value
+            kernel32.ClosePseudoConsole(self.hpc)
+            self.reader.join(2)
+            kernel32.CloseHandle(self.handle)
+            kernel32.CloseHandle(self.hin)
+            kernel32.CloseHandle(self.hout)
+            if self.p.returncode:
+                sys.exit(f"exit code {self.p.returncode}")
+        else:
+            os.write(self.fd, b"q")
+            if self.p.wait(5):
+                sys.exit(f"exit code {self.p.returncode}")
         out = b"".join(b for _, b in self.reads)
         if b"not connected" in out or "STREAMING" not in out.decode(errors="replace") and "IDLE" not in out.decode(errors="replace"):
             sys.exit(f"not the status screen: {out[-2000:]!r}")
@@ -223,12 +392,18 @@ def measure_poll_only(exe, seconds):
     """The same updates without a screen (`--wait`): the socket and the JSON alone."""
     m = Mock("--role", "receiver", "--count")
     p = subprocess.Popen([exe, "--socket", m.path, "--wait", str(seconds), "--once"], stdout=subprocess.DEVNULL)
-    _, status, ru = os.wait4(p.pid, 0)
-    p.returncode = status
+    if WIN:
+        p.wait()
+        cpu_ms = usage_handle(int(p._handle))["cpu"] / 1e6
+        status = p.returncode
+    else:
+        _, status, ru = os.wait4(p.pid, 0)
+        p.returncode = status
+        cpu_ms = (ru.ru_utime + ru.ru_stime) * 1000
     n = len(m.stop())
     if status or n < 0.4 * seconds * 1000 / FAST_MS:
         sys.exit(f"{exe}: status {status}, {n} updates")
-    return {"cpu us/update": (ru.ru_utime + ru.ru_stime) / n * 1e6}
+    return {"cpu us/update": cpu_ms / n * 1000}
 
 
 def measure_idle(exe, seconds):
@@ -243,11 +418,18 @@ def measure_idle(exe, seconds):
 
 def measure_once(argv):
     t = time.perf_counter_ns()
-    pid = os.posix_spawn(argv[0], argv, os.environ, file_actions=[(os.POSIX_SPAWN_OPEN, 1, "/dev/null", os.O_WRONLY, 0)])
-    _, status, ru = os.wait4(pid, 0)
+    if WIN:
+        p = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        p.wait()
+        status = p.returncode
+        cpu_ms = usage_handle(int(p._handle))["cpu"] / 1e6
+    else:
+        pid = os.posix_spawn(argv[0], argv, os.environ, file_actions=[(os.POSIX_SPAWN_OPEN, 1, "/dev/null", os.O_WRONLY, 0)])
+        _, status, ru = os.wait4(pid, 0)
+        cpu_ms = (ru.ru_utime + ru.ru_stime) * 1000
     if status:
         sys.exit(f"{argv}: status {status}")
-    return {"ms": (time.perf_counter_ns() - t) / 1e6, "cpu ms": (ru.ru_utime + ru.ru_stime) * 1000}
+    return {"ms": (time.perf_counter_ns() - t) / 1e6, "cpu ms": cpu_ms}
 
 
 def measure_first_frame(exe, sock):
@@ -277,33 +459,48 @@ def alternate(sides, rounds, f):
     return runs
 
 
+def binary(d, side):
+    return f"{d}/{side}{EXE}"
+
+
 def run(d, out, scale):
     d = os.path.abspath(d)
     rounds = lambda n: max(2, round(n * scale))
     say = lambda what: print(f"{time.strftime('%H:%M:%S')} {what}", flush=True)
     raw = {}
+    sides = [s for s in SIDES if os.path.exists(binary(d, s))]
+    if not sides:
+        sys.exit(f"no binaries in {d}")
     cpu = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True).stdout.strip() if MAC else platform.processor()
-    info = {"system": platform.platform(), "machine": platform.machine(), "cpu": cpu, "cores": os.cpu_count(), "load before": os.getloadavg(),
-            "rustc": subprocess.run(["rustc", "--version"], capture_output=True, text=True).stdout.strip(), "blood": subprocess.run(["blood", "--version"], capture_output=True, text=True).stdout.strip()}
+    load = None if WIN else os.getloadavg()
+    blood_ver = subprocess.run(["blood", "--version"], capture_output=True, text=True)
+    info = {"system": platform.platform(), "machine": platform.machine(), "cpu": cpu, "cores": os.cpu_count(), "load before": load,
+            "rustc": subprocess.run(["rustc", "--version"], capture_output=True, text=True).stdout.strip(),
+            "blood": (blood_ver.stdout or blood_ver.stderr).strip(), "sides": sides}
+    err = f"{d}/blood-build.log"
+    if os.path.exists(err):
+        info["blood build"] = open(err).read()
     say(info)
 
     m = Mock("--role", "sender", "--freeze", "75")
-    for s in SIDES + [f"{s}-fast" for s in SIDES]:   # macOS checks a new binary at its first start
-        measure_once([f"{d}/{s}", "--socket", m.path, "--once"])
+    for s in sides + [f"{s}-fast" for s in sides]:   # macOS checks a new binary at its first start
+        measure_once([binary(d, s), "--socket", m.path, "--once"])
     say("start to exit")
-    raw["once"] = alternate(["true", *SIDES], rounds(100), lambda s: measure_once(["/usr/bin/true"] if s == "true" else [f"{d}/{s}", "--socket", m.path, "--once"]))
+    baseline = ["cmd", "/c", "exit", "0"] if WIN else ["/usr/bin/true"]
+    raw["once"] = alternate(["true", *sides], rounds(100), lambda s: measure_once(baseline if s == "true" else [binary(d, s), "--socket", m.path, "--once"]))
     say("start to first frame")
-    raw["first frame"] = alternate(SIDES, rounds(30), lambda s: measure_first_frame(f"{d}/{s}", m.path))
+    raw["first frame"] = alternate(sides, rounds(30), lambda s: measure_first_frame(binary(d, s), m.path))
     m.stop()
     say("many updates")
-    raw["fast, receiver"] = alternate(SIDES, rounds(5), lambda s: measure_fast(f"{d}/{s}-fast", 5, "receiver"))
-    raw["fast, sender"] = alternate(SIDES[:2], rounds(5), lambda s: measure_fast(f"{d}/{s}-fast", 5, "sender"))
-    raw["poll only"] = alternate(SIDES[:2], rounds(5), lambda s: measure_poll_only(f"{d}/{s}-fast", 3))
+    raw["fast, receiver"] = alternate(sides, rounds(5), lambda s: measure_fast(binary(d, f"{s}-fast"), 5, "receiver"))
+    pair = [s for s in sides if s in ("rust", "blood")]
+    raw["fast, sender"] = alternate(pair, rounds(5), lambda s: measure_fast(binary(d, f"{s}-fast"), 5, "sender"))
+    raw["poll only"] = alternate(pair, rounds(5), lambda s: measure_poll_only(binary(d, f"{s}-fast"), 3))
     say("idle")
-    raw["idle"] = alternate(SIDES[:2], rounds(5), lambda s: measure_idle(f"{d}/{s}", 10))
-    info["load after"] = os.getloadavg()
-    result = {"info": info, "size": {s: os.path.getsize(f"{d}/{s}") for s in SIDES}, **{k: table(v) for k, v in raw.items()}}
-    result["build s"] = {k: spread(v) for k, v in json.load(open(f"{d}/build.json")).items()}
+    raw["idle"] = alternate(pair, rounds(5), lambda s: measure_idle(binary(d, s), 10))
+    info["load after"] = None if WIN else os.getloadavg()
+    result = {"info": info, "size": {s: os.path.getsize(binary(d, s)) for s in sides}, **{k: table(v) for k, v in raw.items()}}
+    result["build s"] = {k: spread(v) for k, v in json.load(open(f"{d}/build.json")).items() if v}
     json.dump({"result": result, "raw": raw}, open(out, "w"), indent=1)
     say("done; [median, lowest, highest, runs]")
     for k, v in result.items():

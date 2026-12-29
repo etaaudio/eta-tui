@@ -1,26 +1,52 @@
 name: Benchmark
-# macOS minutes cost ten times Linux ones: only when the benchmark or this file changes, or by hand.
 on:
   workflow_dispatch:
   push:
-    branches-ignore: [main]
-    paths: [bench/bench.py, .github/workflows/bench.yml]
+    branches: [blood]
+    paths:
+      - bench/**
+      - blood/**
+      - rust/**
+      - mock_status.py
+      - .github/workflows/bench.yml
+      - .github/actions/blood/**
 permissions:
   contents: read
 jobs:
-  macos-arm64:
-    runs-on: macos-15
-    timeout-minutes: 30
+  bench:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      - uses: ./.github/actions/blood
-      - run: python3 bench/bench.py build "$RUNNER_TEMP/bench"
-      - run: python3 bench/bench.py run "$RUNNER_TEMP/bench" "$RUNNER_TEMP/bench/results.json"
-      - uses: actions/upload-artifact@v4
+      - uses: dtolnay/rust-toolchain@1.85.0
+      - uses: actions/setup-python@v5
         with:
-          name: results
+          python-version: "3.12"
+      - uses: ./.github/actions/blood
+      - name: Build
+        shell: bash
+        run: python bench/bench.py build "$RUNNER_TEMP/bench"
+      - name: Measure
+        shell: bash
+        run: python bench/bench.py run "$RUNNER_TEMP/bench" "$RUNNER_TEMP/bench/results.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: results-${{ matrix.os }}
           path: |
             ${{ runner.temp }}/bench/results.json
             ${{ runner.temp }}/bench/build.json
+            ${{ runner.temp }}/bench/blood-build.log
+          if-no-files-found: warn
       - name: Where the time goes (not a measurement)
-        run: python3 bench/profile.py "$RUNNER_TEMP/bench"
+        if: runner.os == 'Linux'
+        continue-on-error: true
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y valgrind
+          python bench/profile.py "$RUNNER_TEMP/bench"

@@ -5,8 +5,34 @@ runs:
   steps:
     - shell: bash
       run: |
-        curl -fsSL --retry 3 https://blood-lang.org/install.sh -o "$RUNNER_TEMP/install-blood.sh"
-        sh "$RUNNER_TEMP/install-blood.sh" --version 0.0.26
-        echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-        "$HOME/.blood/bin/blood" --version
+        set -euo pipefail
+        if [ "$RUNNER_OS" = "Windows" ]; then
+          base="https://github.com/anomalyco/blood/releases/download/v0.0.26"
+          zip="$RUNNER_TEMP/blood-0.0.26-windows-x86_64.zip"
+          curl -fsSL --retry 3 "$base/blood-0.0.26-windows-x86_64.zip" -o "$zip"
+          curl -fsSL --retry 3 "$base/SHA256SUMS.txt" -o "$RUNNER_TEMP/SHA256SUMS.txt"
+          want=$(awk '/blood-0.0.26-windows-x86_64.zip/ { print $1; exit }' "$RUNNER_TEMP/SHA256SUMS.txt")
+          got=$(sha256sum "$zip" | awk '{ print $1 }')
+          if [ "$got" != "$want" ]; then
+            echo "Blood zip SHA-256 mismatch"
+            exit 1
+          fi
+          dest="$RUNNER_TEMP/blood-026"
+          rm -rf "$dest"
+          mkdir -p "$dest"
+          tar -xf "$zip" -C "$dest"
+          exe=$(find "$dest" -name blood.exe | head -1)
+          if [ -z "$exe" ]; then
+            echo "blood.exe not found in the Windows archive"
+            exit 1
+          fi
+          bindir=$(dirname "$exe")
+          echo "$bindir" >> "$GITHUB_PATH"
+          "$exe" --version
+        else
+          curl -fsSL --retry 3 https://blood-lang.org/install.sh -o "$RUNNER_TEMP/install-blood.sh"
+          sh "$RUNNER_TEMP/install-blood.sh" --version 0.0.26
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+        fi
         clang --version | head -1

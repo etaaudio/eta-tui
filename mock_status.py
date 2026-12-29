@@ -236,5 +236,8 @@ while True:
             answer["name" if role == "receiver" else "receiver"] = f"eta-rx {replies:06}"
         reply = (json.dumps(answer) + "\n").encode()
         if cmd == "status" and "--stamps" in options:
-            stamps.append(time.monotonic_ns())
+            t = time.monotonic_ns()
+            stamps.append(t)
+            with open(options["--stamps"], "a") as f:
+                f.write(f"{t}\n")
         c.sendall(reply)
