@@ -16,7 +16,7 @@ pub fn audio(name: str) -> bool {
 }
 
 pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
-    let s = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? } catch { _ => return false }
+    let s = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? } catch { std.sys.IoError { .. } => return false }
     s.kind is .Dir
 }
 
@@ -28,7 +28,7 @@ pub struct Item { path: str, dir: bool }
 /// A folder's entries worth showing or playing: sub-folders and audio files, in name order.
 pub fn entries(dir: str) -> Vec<Item> needs { std.sys.Fs } {
     let out: Vec<Item> = []
-    let all = try { std.sys.Fs.list(dir)? } catch { _ => return out }
+    let all = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return out }
     for e in all {
         if e.name.starts_with(".") { continue }
         let path = std.path.join(dir, e.name)
@@ -116,7 +116,7 @@ pub fn Browser.go(mut b: Browser, move dir: str) needs { std.sys.Fs } {
 }
 
 pub fn Browser.up(mut b: Browser) needs { std.sys.Fs } {
-    let parent = try { std.path.parent(b.dir)? } catch { _ => return }
+    let parent = try { std.path.parent(b.dir)? } catch { std.NotFound { .. } => return }
     b.go(move parent)
 }
 
