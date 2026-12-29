@@ -219,7 +219,7 @@ def screen(bins):
         runs += [(role, c, r, over, ["p", "\x1b", "b"], {}) for role in ("sender", "receiver") for over in ({}, {"last_error": "busy: another sender has it"})
                  for c, r in ((40, 12), (60, 15), (20, 6), (200, 60), (79, 17), (97, 21))]
         runs += [("sender", 100, 24, {}, ["b"], {"COLORTERM": "truecolor"}), ("sender", 100, 24, {"player": {"track": LONG, "index": 0, "count": 1}}, ["resize", "resize"], {})]
-        with multiprocessing.Pool(min(8, 2 * os.cpu_count())) as pool:
+        with multiprocessing.get_context("spawn").Pool(min(8, 2 * os.cpu_count())) as pool:
             results = pool.starmap_async(one_screen, [(bins, home, *r) for r in runs], chunksize=1).get(240)
     n, bad = sum(r[0] for r in results), sum(r[1] for r in results)
     print(f"screen: {len(runs)} terminals, {n} screens compared, {bad} different", flush=True)
