@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Measures the Rust eta-tui against the Blood one, both fed by mock_status.py.
 
-usage: python3 bench/bench.py build <dir> [rounds]         build every variant into <dir>, and time the builds
+usage: python3 bench/bench.py build <dir> [rounds]         build every variant into <dir>, and time the builds;
+                                                            <dir> outside the repo, as Blood's cache must be
        python3 bench/bench.py run <dir> <out.json> [scale]  measure them; scale 0.1 is a quick look
 
 Variants: `rust` and `blood` are the shipped builds. `rust-lto` and `blood-lto` turn on what each compiler still offers.

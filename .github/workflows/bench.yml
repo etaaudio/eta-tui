@@ -14,13 +14,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/blood
-      - run: python3 bench/bench.py build bench/out
-      - run: python3 bench/bench.py run bench/out bench/out/results.json
+      - run: python3 bench/bench.py build "$RUNNER_TEMP/bench"
+      - run: python3 bench/bench.py run "$RUNNER_TEMP/bench" "$RUNNER_TEMP/bench/results.json"
       - uses: actions/upload-artifact@v4
         with:
           name: results
           path: |
-            bench/out/results.json
-            bench/out/build.json
+            ${{ runner.temp }}/bench/results.json
+            ${{ runner.temp }}/bench/build.json
       - name: Where the time goes (not a measurement)
-        run: python3 bench/profile.py bench/out
+        run: python3 bench/profile.py "$RUNNER_TEMP/bench"
