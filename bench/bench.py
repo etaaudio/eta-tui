@@ -73,7 +73,7 @@ def build(out, rounds):
     rust_bin = f"eta-tui{EXE}"
 
     def cargo(target, **env):
-        return sh(["cargo", "build", "--release", "--offline", "--quiet"], rust, CARGO_TARGET_DIR=target, **env)
+        return sh(["cargo", "build", "--release", "--offline", "--quiet"], rust, CARGO_TARGET_DIR=target, CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS="true", **env)
 
     def bloodc(exe, cache, *flags):
         return sh(["blood", "build", "-o", exe, *flags], blood, BLOOD_CACHE_DIR=cache, BLOOD_PKG_CACHE=f"{out}/pkgs")
@@ -476,7 +476,7 @@ def run(d, out, scale):
     blood_ver = subprocess.run(["blood", "--version"], capture_output=True, text=True)
     info = {"system": platform.platform(), "machine": platform.machine(), "cpu": cpu, "cores": os.cpu_count(), "load before": load,
             "rustc": subprocess.run(["rustc", "--version"], capture_output=True, text=True).stdout.strip(),
-            "blood": (blood_ver.stdout or blood_ver.stderr).strip(), "sides": sides}
+            "blood": (blood_ver.stdout or blood_ver.stderr).strip(), "sides": sides, "rust overflow checks": "on"}
     err = f"{d}/blood-build.log"
     if os.path.exists(err):
         info["blood build"] = open(err).read()

@@ -3,46 +3,33 @@ description: Blood 0.0.26, the version blood/package.blood pins
 runs:
   using: composite
   steps:
-    - shell: bash
+    - if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = "Stop"
+        $llvm = "C:\Program Files\LLVM\bin"
+        if (-not (Test-Path "$llvm\clang.exe")) { throw "clang is not at $llvm" }
+        if (-not (Test-Path "$llvm\lld-link.exe")) { throw "lld-link is not at $llvm" }
+        Add-Content -Path $env:GITHUB_PATH -Value $llvm
+        $env:PATH = "$llvm;$env:PATH"
+        $clang = (clang --version | Select-Object -First 1)
+        Write-Host $clang
+        if ($clang -notmatch "clang version (\d+)" -or [int]$Matches[1] -lt 16) { throw "clang 16 or newer is required: $clang" }
+        lld-link --version
+        $installer = Join-Path $env:RUNNER_TEMP "install-blood.ps1"
+        Invoke-WebRequest -Uri "https://blood-lang.org/install.ps1" -OutFile $installer
+        $root = Join-Path $env:RUNNER_TEMP "blood-install"
+        & $installer -Version 0.0.26 -ExpectedSha256 99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb -InstallRoot $root -NoPathUpdate
+        $blood = Join-Path $root "bin\blood.exe"
+        if (-not (Test-Path $blood)) { throw "blood.exe was not installed" }
+        Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $root "bin")
+        & $blood --version
+    - if: runner.os != 'Windows'
+      shell: bash
       run: |
         set -euo pipefail
-        if [ "$RUNNER_OS" = "Windows" ]; then
-          base="https://github.com/anomalyco/blood/releases/download/v0.0.26"
-          zip="$RUNNER_TEMP/blood-0.0.26-windows-x86_64.zip"
-          curl -fsSL --retry 3 "$base/blood-0.0.26-windows-x86_64.zip" -o "$zip"
-          curl -fsSL --retry 3 "$base/SHA256SUMS.txt" -o "$RUNNER_TEMP/SHA256SUMS.txt"
-          want=$(awk '/blood-0.0.26-windows-x86_64.zip/ { print tolower($1); exit }' "$RUNNER_TEMP/SHA256SUMS.txt" | tr -d '\r')
-          got=$(python -c "import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest())" "$zip")
-          echo "Blood zip SHA-256 want=$want got=$got"
-          if [ "$got" != "$want" ]; then
-            echo "Blood zip SHA-256 mismatch"
-            exit 1
-          fi
-          dest="$RUNNER_TEMP/blood-026"
-          rm -rf "$dest"
-          mkdir -p "$dest"
-          python -c "import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" "$zip" "$dest"
-          exe=$(find "$dest" -name blood.exe -print -quit)
-          if [ -z "$exe" ]; then
-            echo "blood.exe not found in the Windows archive"
-            exit 1
-          fi
-          bindir=$(dirname "$exe")
-          echo "$bindir" >> "$GITHUB_PATH"
-          "$exe" --version
-          if ! command -v clang >/dev/null; then
-            for dir in "/c/Program Files/LLVM/bin" "/c/Program Files/Microsoft Visual Studio/2022/Enterprise/VC/Tools/Llvm/x64/bin"; do
-              if [ -x "$dir/clang.exe" ]; then
-                echo "$dir" >> "$GITHUB_PATH"
-                export PATH="$dir:$PATH"
-                break
-              fi
-            done
-          fi
-        else
-          curl -fsSL --retry 3 https://blood-lang.org/install.sh -o "$RUNNER_TEMP/install-blood.sh"
-          sh "$RUNNER_TEMP/install-blood.sh" --version 0.0.26
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-          "$HOME/.blood/bin/blood" --version
-        fi
+        curl -fsSL --retry 3 https://blood-lang.org/install.sh -o "$RUNNER_TEMP/install-blood.sh"
+        sh "$RUNNER_TEMP/install-blood.sh" --version 0.0.26
+        echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+        "$HOME/.blood/bin/blood" --version
         clang --version | head -1
