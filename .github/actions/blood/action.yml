@@ -11,8 +11,9 @@ runs:
           zip="$RUNNER_TEMP/blood-0.0.26-windows-x86_64.zip"
           curl -fsSL --retry 3 "$base/blood-0.0.26-windows-x86_64.zip" -o "$zip"
           curl -fsSL --retry 3 "$base/SHA256SUMS.txt" -o "$RUNNER_TEMP/SHA256SUMS.txt"
-          want=$(awk '/blood-0.0.26-windows-x86_64.zip/ { print $1; exit }' "$RUNNER_TEMP/SHA256SUMS.txt")
-          got=$(sha256sum "$zip" | awk '{ print $1 }')
+          want=$(awk '/blood-0.0.26-windows-x86_64.zip/ { print tolower($1); exit }' "$RUNNER_TEMP/SHA256SUMS.txt" | tr -d '\r')
+          got=$(sha256sum "$zip" | awk '{ print tolower($1) }' | tr -d '\r')
+          echo "Blood zip SHA-256 want=$want got=$got"
           if [ "$got" != "$want" ]; then
             echo "Blood zip SHA-256 mismatch"
             exit 1
@@ -20,8 +21,8 @@ runs:
           dest="$RUNNER_TEMP/blood-026"
           rm -rf "$dest"
           mkdir -p "$dest"
-          tar -xf "$zip" -C "$dest"
-          exe=$(find "$dest" -name blood.exe | head -1)
+          unzip -q "$zip" -d "$dest"
+          exe=$(find "$dest" -name blood.exe -print -quit)
           if [ -z "$exe" ]; then
             echo "blood.exe not found in the Windows archive"
             exit 1
@@ -29,6 +30,15 @@ runs:
           bindir=$(dirname "$exe")
           echo "$bindir" >> "$GITHUB_PATH"
           "$exe" --version
+          if ! command -v clang >/dev/null; then
+            for dir in "/c/Program Files/LLVM/bin" "/c/Program Files/Microsoft Visual Studio/2022/Enterprise/VC/Tools/Llvm/x64/bin"; do
+              if [ -x "$dir/clang.exe" ]; then
+                echo "$dir" >> "$GITHUB_PATH"
+                export PATH="$dir:$PATH"
+                break
+              fi
+            done
+          fi
         else
           curl -fsSL --retry 3 https://blood-lang.org/install.sh -o "$RUNNER_TEMP/install-blood.sh"
           sh "$RUNNER_TEMP/install-blood.sh" --version 0.0.26
