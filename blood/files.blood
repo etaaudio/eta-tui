@@ -1,0 +1,168 @@
+/// Playing files: gathering them, starting playback, and the in-terminal file browser.
+/// SPDX-License-Identifier: MIT
+///
+/// Folders are gathered as the Mac's `eta play` does: their audio files, recursively, in name order, hidden files skipped,
+/// up to 200 tracks. The Linux sender gets the list over its status socket (`play files`); on the Mac `eta play` hands the
+/// files to etad.
+namespace eta_tui
+
+pub const MAX_TRACKS: u64 = 200
+
+/// What the sender can decode. The Mac's etad also plays ALAC and CAF (through AudioToolbox).
+pub fn audio(name: str) -> bool {
+    let ext = std.text.ascii_lower_str(std.path.extension(name) ?? "")
+    ext == "flac" || ext == "wav" || ext == "wave" || ext == "aif" || ext == "aiff" || ext == "aifc" || ext == "dsf" || ext == "dff"
+        || std.os.target() is .MacOs && (ext == "m4a" || ext == "alac" || ext == "caf")
+}
+
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let s = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? } catch { _ => return false }
+    s.kind is .Dir
+}
+
+pub fn file_name(path: str) -> str { std.path.file_name(path) ?? "" }
+
+/// A sub-folder or an audio file.
+pub struct Item { path: str, dir: bool }
+
+/// A folder's entries worth showing or playing: sub-folders and audio files, in name order.
+pub fn entries(dir: str) -> Vec<Item> needs { std.sys.Fs } {
+    let out: Vec<Item> = []
+    let all = try { std.sys.Fs.list(dir)? } catch { _ => return out }
+    for e in all {
+        if e.name.starts_with(".") { continue }
+        let path = std.path.join(dir, e.name)
+        let folder = match e.kind { .Dir => true, .File => false, _ => is_dir(path) }
+        if folder || audio(e.name) { out.push(Item { path, dir: folder }) }
+    }
+    out.sort_by({ a, b => a.path.cmp(b.path) })
+    out
+}
+
+/// Files as given, folders as their audio files, recursively; at most 200.
+pub fn gather(paths: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for p in paths { gather_into(p, is_dir(p), mut out) }
+    out
+}
+
+priv fn gather_into(path: str, dir: bool, mut out: Vec<str>) needs { std.sys.Fs } {
+    if out.len() >= MAX_TRACKS { return }
+    if !dir { out.push(path.clone()); return }
+    for e in entries(path) { gather_into(e.path, e.dir, mut out) }
+}
+
+/// An absolute path as the sender should open it: joined to `cwd`, without `.` parts or doubled slashes.
+pub fn absolute(cwd: str, path: str) -> str {
+    let full = if path.starts_with("/") { path.clone() } else { "${cwd}/${path}" }
+    let out = ""
+    for part in std.text.split(full, "/") {
+        if part.len() == 0 || part == "." { continue }
+        out.push("/")
+        out.push(part)
+    }
+    if out.len() == 0 { "/" } else { out }
+}
+
+/// Start playing `files` from track `start`. The answer is what to tell the user.
+pub fn play_files(socket: str, cwd: str, files: Vec<str>, start: u64) -> str needs { Link, std.sys.Process } fails { Refused } {
+    if files.is_empty() { fail Refused { why: "no audio files there (FLAC, WAV, AIFF, DSF, DFF)" } }
+    if std.os.target() is .MacOs { return play_on_mac(files, start)? }
+    let cmd = "play files ${start}"
+    for f in files {
+        let a = absolute(cwd, f)
+        if a.contains("\t") || a.contains("\n") { fail Refused { why: "can't send this file name: ${a}" } }
+        cmd.push("\t")
+        cmd.push(a)
+    }
+    let _ = Link.ask(socket, cmd)?
+    let n = files.len()
+    "playing ${start + 1} of ${n} track${if n == 1 { "" } else { "s" }}"
+}
+
+/// etad takes files from `eta play`, which opens them as you and passes them over XPC.
+priv fn play_on_mac(files: Vec<str>, start: u64) -> str needs { std.sys.Process } fails { Refused } {
+    let cmd = std.sys.command("eta")
+    std.sys.arg(mut cmd, "play")
+    for i in start..files.len() { std.sys.arg(mut cmd, files[i]) }
+    let out = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.Nonzero { output } => fail Refused { why: output.stderr.trim() },
+        std.sys.IoError { path, kind } => fail Refused { why: "eta play: ${os_text(std.sys.IoError { path, kind })}" },
+    }
+    out.stdout.trim()
+}
+
+/// The file browser popup (key f): folders and audio files; Enter plays from the chosen file.
+pub struct Browser { dir: str, items: Vec<Item>, sel: u64 = 0 }
+
+/// Files to play, and which comes first.
+pub struct Playing { files: Vec<str>, start: u64 }
+
+pub fn Browser.open(move dir: str) -> Browser needs { std.sys.Fs } { Browser { items: entries(dir), dir } }
+
+/// Where the browser starts: the Music folder if there is one, else home.
+pub fn start_dir() -> str needs { std.sys.Fs, std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "."
+    let music = std.path.join(home, "Music")
+    if is_dir(music) { music } else { home }
+}
+
+pub fn Browser.go(mut b: Browser, move dir: str) needs { std.sys.Fs } {
+    let from = std.mem.replace(mut b.dir, move dir)
+    b.items = entries(b.dir)
+    // going up: land on the folder we came from
+    b.sel = 0
+    for i in 0..b.items.len() { if b.items[i].path == from { b.sel = i } }
+}
+
+pub fn Browser.up(mut b: Browser) needs { std.sys.Fs } {
+    let parent = try { std.path.parent(b.dir)? } catch { _ => return }
+    b.go(move parent)
+}
+
+pub fn Browser.on_dir(b: Browser) -> bool { b.sel < b.items.len() && b.items[b.sel].dir }
+
+/// Enter on the selection: a folder opens; a file gives the folder's audio files and its index.
+pub fn Browser.enter(mut b: Browser) -> Option<Playing> needs { std.sys.Fs } {
+    if b.sel >= b.items.len() { return .None }
+    let path = b.items[b.sel].path.clone()
+    if b.items[b.sel].dir {
+        b.go(move path)
+        return .None
+    }
+    let files: Vec<str> = []
+    let start: u64 = 0
+    for e in b.items {
+        if e.dir || files.len() == MAX_TRACKS { continue }
+        if e.path == path { start = files.len() }
+        files.push(e.path.clone())
+    }
+    .Some(Playing { files, start })
+}
+
+/// `a`: everything in the selected folder (or this one), recursively.
+pub fn Browser.all(b: Browser) -> Vec<str> needs { std.sys.Fs } {
+    gather([if b.on_dir() { b.items[b.sel].path.clone() } else { b.dir.clone() }])
+}
+
+/// The file browser: folders and audio files; Enter plays from the file chosen.
+pub fn draw_browser(mut g: terminal.Grid, b: Browser) {
+    let w = std.num.min<u64>(g.cols.saturating_sub(8), 100)
+    let h = g.rows.saturating_sub(4)
+    let r = rect((g.cols - w) / 2, (g.rows - h) / 2, w, h)
+    let rows = h.saturating_sub(4)
+    let n = b.items.len()
+    let first = std.num.min<u64>(b.sel.saturating_sub(rows.saturating_sub(1)), n.saturating_sub(std.num.max<u64>(rows, 1)))
+    let lines: Vec<Vec<Span>> = [line(b.dir.clone(), fg(DARK_GRAY))]
+    if n == 0 { lines.push(line("  (no folders or audio files here)", PLAIN)) }
+    for i in first..std.num.min<u64>(n, first + rows) {
+        let name = file_name(b.items[i].path)
+        let sel = i == b.sel
+        let style = if sel { MARKED } else if b.items[i].dir { fg(CYAN) } else { PLAIN }
+        lines.push(line("${if sel { "▶" } else { " " }} ${name}${if b.items[i].dir { "/" } else { "" }}", style))
+    }
+    lines.push(line("Enter play from here / open   a play all   ← up   Esc close", fg(DARK_GRAY)))
+    terminal.clear_rect(mut g, r.area(), PLAIN)
+    let a = draw_boxed(mut g, r, "Play files")
+    draw_lines(mut g, a, lines)
+}

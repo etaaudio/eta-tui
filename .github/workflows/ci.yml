@@ -1,29 +1,29 @@
 name: CI
-
 on:
-  push:
-    branches: [main]
-    paths-ignore: ["**.md"]
   pull_request:
-    paths-ignore: ["**.md"]
-  workflow_dispatch:
-
 permissions:
   contents: read
-
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
-
 jobs:
   test:
-    name: Linux (${{ matrix.runner }})
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-latest, ubuntu-24.04-arm]
-    runs-on: ${{ matrix.runner }}
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v5
-      - run: cargo test --release --locked
-      - run: cargo build --release --locked
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/blood
+      - name: Rust tests and build
+        run: cargo test --release --locked && cargo build --release --locked
+        working-directory: rust
+      - name: Blood check, lint, tests and build
+        run: blood check && blood lint && blood test && blood build -o ../eta-tui-blood
+        working-directory: blood
+      - name: Both show the same
+        run: |
+          python3 -m venv /tmp/venv && /tmp/venv/bin/pip install --quiet pyte==0.8.2
+          /tmp/venv/bin/python tools/parity.py rust/target/release/eta-tui ./eta-tui-blood

@@ -1,0 +1,12 @@
+name: Install Blood
+description: Blood 0.0.26, the version blood/package.blood pins
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        curl -fsSL --retry 3 https://blood-lang.org/install.sh -o "$RUNNER_TEMP/install-blood.sh"
+        sh "$RUNNER_TEMP/install-blood.sh" --version 0.0.26
+        echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+        "$HOME/.blood/bin/blood" --version
+        clang --version | head -1

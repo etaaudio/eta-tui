@@ -1,0 +1,211 @@
+/// Buffer sizes and send cycles: what is on offer, what fits, how it plays, and the picture of it.
+/// SPDX-License-Identifier: MIT
+namespace eta_tui
+
+/// The receiver's buffer level picker (`buffer <ms>`, SPEC 1.4, 1.12): a row per preset.
+/// From 10 ms up a level is whole ms; 12, 24, 48 and 96 are a whole number of sends at every cycle in CYCLES.
+/// All are listed; one the receiver (`buffer_min_ms`) or the cycle can't do says why, and Enter doesn't take it.
+pub const BUFFERS: [(u32, str); 23] = [
+    (350, "may click: fastest, with 0.125 ms sends"),
+    (400, "may click: with 0.125 ms sends"),
+    (500, "may click"),
+    (750, "may click"),
+    (1_000, "may click"),
+    (1_500, "may click"),
+    (2_000, "may click"),
+    (3_000, "may click"),
+    (5_000, "may click"),
+    (6_000, "may click"),
+    (10_000, "low latency: needs busy mode on a PREEMPT_RT kernel"),
+    (12_000, ""),
+    (20_000, "very low: real-time kernel recommended"),
+    (24_000, ""),
+    (30_000, "low: wired, a quiet receiver"),
+    (48_000, ""),
+    (50_000, "default: a direct cable"),
+    (96_000, ""),
+    (100_000, "a busy wired network"),
+    (150_000, ""),
+    (200_000, "Wi-Fi"),
+    (300_000, "weak Wi-Fi"),
+    (500_000, "most robust, half a second behind"),
+]
+
+/// The sender's cycle picker (`cycle <us>`, SPEC 1.6).
+pub const CYCLES: [(u32, str); 7] = [
+    (125, "8,000 cycles/s: only for buffers under 1 ms, twice the load"),
+    (250, "4,000 cycles/s: steadiest on a quiet wired link, most load"),
+    (500, "2,000 cycles/s: default"),
+    (1000, "1,000 cycles/s"),
+    (2000, "500 cycles/s: lighter load, bigger packets"),
+    (3000, "333 cycles/s"),
+    (4000, "250 cycles/s: Wi-Fi, fewest packets"),
+]
+
+/// A ready-made pair of buffer and send cycle, in us.
+pub struct Preset { name: str, buffer: u32, cycle: u32, note: str }
+
+/// Ready-made pairs (`d`). Any other pair is the user's own, set with `b` and `c`. Smooth, as in ODE: the fewest packets
+/// and interrupts.
+pub const DEFAULTS: [Preset; 2] = [
+    Preset { name: "ETA", buffer: 20_000, cycle: 500, note: "live: what ETA is tested with" },
+    Preset { name: "Smooth", buffer: 300_000, cycle: 4_000, note: "fewest packets, 0.3 s behind" },
+]
+
+/// "1.5", "20"
+pub fn ms(us: u32) -> str { plain(us.to_f64() / 1000.0) }
+
+/// Frames in that time, to the nearest one: "882 samples", or nothing without a rate.
+pub fn samples(us: u32, rate: Option<u32>) -> str {
+    let .Some(r) = rate else { return "" }
+    "${(us.to_u64() * r.to_u64() + 500_000) / 1_000_000} samples"
+}
+
+pub fn fits(us: u32, cycle: u32) -> bool { us % std.num.max<u32>(cycle, 1) == 0 }
+
+priv fn div_ceil(a: u32, b: u32) -> u32 { (a + b - 1) / b }
+
+priv fn offered(us: u32, cycle: u32, min: u32) -> bool { us >= min && us >= 2 * cycle }
+
+/// The next buffer up or down that is a whole number of send cycles, from the smallest the receiver can do to 500 ms.
+pub fn buffer_step(us: u32, cycle: u32, min: u32, up: bool) -> u32 {
+    let n = if up { us / 125 + 1 } else { div_ceil(us, 125).saturating_sub(1) }
+    while n >= 1 && (!up || n <= 4000) {
+        let b = n * 125
+        if fits(b, cycle) && offered(b, cycle, min) && (b < 10_000 || b % 1000 == 0) { return b }
+        if up { n += 1 } else { n -= 1 }
+    }
+    us
+}
+
+/// How many sends one block of the picture stands for: as few as make 40 blocks or less, and a whole number of blocks when
+/// the sends fit evenly.
+pub fn block_sends(us: u32, cycle: u32) -> u32 {
+    let even = fits(us, cycle)
+    for k in 1..us / std.num.max<u32>(cycle, 1) + 1 {
+        if div_ceil(us, cycle * k) <= 40 && (!even || us / cycle % k == 0) { return k }
+    }
+    1
+}
+
+/// What is wrong with a pair, and whether it can't work at all.
+pub struct Misfit { why: str, never: bool }
+
+pub fn fit_warning(us: u32, cycle: u32, min: u32) -> Option<Misfit> {
+    if us < min {
+        return .Some(Misfit { why: "This receiver can't: its smallest buffer is ${ms(min)} ms. Smaller ones need a receiver in fast mode.", never: true })
+    }
+    if us < 2 * cycle {
+        return .Some(Misfit { why: "Too small: it must hold two sends, ${ms(2 * cycle)} ms or more. Or pick a shorter send cycle.", never: true })
+    }
+    if fits(us, cycle) { return .None }
+    let down = buffer_step(us, cycle, min, false)
+    let up = buffer_step(us, cycle, min, true)
+    let near = if down < us && up > us { "${ms(down)} or ${ms(up)} ms fits" } else if down < us { "${ms(down)} ms fits" } else { "${ms(up)} ms fits" }
+    .Some(Misfit { why: "Uneven: ${fixed(us.to_f64() / cycle.to_f64(), 1)} sends, so the last one is cut. It still plays; ${near} evenly.", never: false })
+}
+
+/// How a buffer and a send cycle play: 0 clear, 1 rare gaps, 2 gaps, 3 broken (the same in ETA Player: EtaPanel.swift and
+/// windows/buffer_fit.h). Before there is anything to count it is a forecast: gaps plus times run dry in 20 s, measured on one
+/// Raspberry Pi 4 in fast mode with one USB DAC over a cable, the worst run. After 20 s of music the receiver's own count decides.
+priv const MEASURED_CYCLES: [u32; 6] = [125, 250, 500, 1000, 2000, 4000]
+priv const MEASURED: [(u32, [u8; 6]); 9] = [
+    (500, [3, 3, 3, 3, 3, 3]),
+    (1_000, [2, 2, 2, 3, 3, 3]),
+    (2_000, [1, 2, 3, 3, 3, 3]),
+    (3_000, [1, 1, 0, 1, 3, 3]),
+    (5_000, [2, 0, 0, 1, 3, 3]),
+    (10_000, [1, 0, 0, 1, 1, 0]),
+    (14_000, [0, 0, 1, 1, 1, 0]),
+    (20_000, [0, 0, 0, 1, 1, 0]),
+    (50_000, [0, 0, 0, 0, 0, 0]),
+]
+
+/// Sizes between two measured ones play like the smaller.
+pub fn play_forecast(us: u32, cycle: u32) -> u8 {
+    if us < 2 * cycle || cycle < MEASURED_CYCLES[0] || us < MEASURED[0].0 { return 3 }
+    let row: u64 = 0
+    let col: u64 = 0
+    for i in 0..9 { if MEASURED[i].0 <= us { row = i } }
+    for i in 0..6 { if MEASURED_CYCLES[i] <= cycle { col = i } }
+    MEASURED[row].1[col]
+}
+
+/// The gaps counted for the pair in use, `(buffer, cycle)` in us; `since` in s.
+@derive(Copy)
+pub struct PlayTrack {
+    buffer: u32 = 0,
+    cycle: u32 = 0,
+    since: f64 = 0.0,
+    base: Option<f64> = Option<f64>.None,
+    last: Option<u8> = Option<u8>.None,
+    cur: u8 = 0,
+}
+
+/// Every status: `count` is the stream's gaps and dry moments so far, `now` in s. The first 3 s, the start, don't count.
+pub fn PlayTrack.update(mut t: PlayTrack, buffer: u32, cycle: u32, playing: bool, count: f64, now: f64) {
+    if buffer != t.buffer || cycle != t.cycle { t = PlayTrack { buffer, cycle, since: now } }
+    let went_back = if t.base is .Some(b) { count < b } else { false }
+    if !playing || went_back {
+        t.base = .None
+        t.cur = 0
+        t.since = now
+        return
+    }
+    let .Some(b) = t.base else {
+        if now - t.since >= 3.0 {
+            t.base = .Some(count)
+            t.since = now
+        }
+        return
+    }
+    let n = count - b
+    t.cur = if n < 1.0 { 0 } else if n < 10.0 { 1 } else if n < 100.0 { 2 } else { 3 }
+    if now - t.since >= 20.0 { t = PlayTrack { buffer, cycle, since: now, base: .Some(count), last: .Some(t.cur) } }
+}
+
+/// What was counted holds only for the pair in use; another one gets its forecast.
+pub fn PlayTrack.level(t: PlayTrack, buffer: u32, cycle: u32) -> u8 {
+    if buffer < 2 * cycle { return 3 }
+    let forecast = play_forecast(buffer, cycle)
+    if buffer == t.buffer && cycle == t.cycle { std.num.max<u8>(t.last ?? forecast, t.cur) } else { forecast }
+}
+
+/// The picture's columns: with its label, inside an 80-column terminal.
+priv const PICTURE: u64 = 64
+
+/// The buffer as a row of sends, with its samples below, in the colour of how it plays.
+pub fn buffer_view(us: u32, cycle_us: u32, min: u32, rate: Option<u32>, level: u8) -> Vec<Vec<Span>> {
+    let cycle = std.num.max<u32>(cycle_us, 1)
+    let block = cycle * block_sends(us, cycle)
+    let warn = fit_warning(us, cycle, min)
+    let never = if warn is .Some(w) { w.never } else { false }
+    let color = if never || level >= 3 { RED } else if level == 0 { GREEN } else if level == 1 { YELLOW } else { ORANGE }
+    let bar: Vec<Span> = [raw("       ")]
+    for c in 0..PICTURE {
+        let gap = c + 1 < PICTURE && block_at(c, us, block) != block_at(c + 1, us, block)
+        bar.push(styled(if gap { " " } else { "█" }, fg(color)))
+    }
+    let n = block / cycle
+    let what = if n == 1 { "one send" } else { "${n} sends" }
+    let holds = if rate is .Some(_) { samples(block, rate) } else { "${ms(block)} ms" }
+    let lines: Vec<Vec<Span>> = [line("${ms(us)} ms buffer, ${ms(cycle)} ms send cycle. Each block is ${what}: ${holds}.", fg(DARK_GRAY)), move bar]
+    if rate is .Some(r) { lines.push(line(scale(us, r), fg(DARK_GRAY))) }
+    match warn {
+        .None => lines.push(line("✓ Even: ${us / cycle} sends fit.", fg(GREEN))),
+        .Some(w) => lines.push(line("⚠ ${w.why}", fg(if w.never { RED } else { YELLOW }))),
+    }
+    lines
+}
+
+priv fn block_at(c: u64, us: u32, block: u32) -> u64 { (c * 2 + 1) * us.to_u64() / (2 * PICTURE) / block.to_u64() }
+
+/// The sample counts at each quarter, right-aligned under the picture.
+priv fn scale(us: u32, rate: u32) -> str {
+    let s = "${left("${plain(rate.to_f64() / 1000.0)}k", 6)} 0"
+    for q in 1..5 {
+        let n = (us.to_u64() * rate.to_u64() * q + 2_000_000) / 4_000_000
+        s.push(right("${n}", 7 + PICTURE * q / 4 - s.len()))
+    }
+    s
+}

@@ -1,0 +1,558 @@
+/// What eta-tui knows, and what each key and each poll does to it.
+/// SPDX-License-Identifier: MIT
+namespace eta_tui
+
+pub const POLL_NS: u64 = 200_000_000
+priv const HISTORY: u64 = 150   // 30 s at 5 polls/s
+priv const SECOND: u64 = 1_000_000_000
+
+/// A line for the user: what was done, or why not.
+pub struct Notice { text: str, bad: bool }
+
+/// A reply, or why there is none.
+pub enum Answer {
+    Reply { v: std.json.Value },
+    Lost { why: str },
+}
+
+/// The output-path picker: row 0 is "automatic", then the interfaces.
+pub struct Picker {
+    mode: str,
+    items: Vec<std.json.Value>,
+    sel: u64,
+    /// The interface awaiting a y/n (Wi-Fi).
+    confirm: Option<str> = Option<str>.None,
+}
+
+/// The receiver's DAC picker: one row per playback device.
+pub struct Outputs {
+    items: Vec<std.json.Value>,
+    sel: u64,
+    /// The DACs to play, in order: the first leads (revision 1.10).
+    ticked: Vec<str>,
+}
+
+/// The pairing popup (both roles): `peers` refreshed about once a second.
+pub struct Pairing {
+    peers: Answer,
+    /// The marked device's id, as the list changes its order all the time; "": none yet.
+    sel: str = "",
+    /// The id of a `refused` device awaiting y/n.
+    confirm: Option<str> = Option<str>.None,
+    /// Receiver: the id of a paired sender awaiting y/n to unpair just it.
+    unpair_one: Option<str> = Option<str>.None,
+    last: u64,
+}
+
+/// The cycle to set once the receiver holds this buffer: before, a long one is refused.
+@derive(Copy)
+pub struct Want { buffer: u32, cycle: u32, since: u64 }
+
+/// Times are `Clock.now()` ns, sizes us.
+pub struct App {
+    socket: str,
+    /// The folder eta-tui was started in.
+    cwd: str,
+    status: Answer,
+    /// The role in the last reply: it holds while none comes, as when the service starts again.
+    was_sender: bool = false,
+    track: PlayTrack = PlayTrack {},
+    started: u64,
+    /// Buffered / level ms x 10.
+    level: std.VecDeque<u64>,
+    picker: Option<Picker> = Option<Picker>.None,
+    outputs: Option<Outputs> = Option<Outputs>.None,
+    /// Receiver: the buffer level picker's selection.
+    buffer_pick: Option<u32> = Option<u32>.None,
+    /// Sender: the send cycle picker's selected row.
+    cycle_pick: Option<u64> = Option<u64>.None,
+    /// Sender: the selected row of DEFAULTS.
+    default_pick: Option<u64> = Option<u64>.None,
+    want_cycle: Option<Want> = Option<Want>.None,
+    pairing: Option<Pairing> = Option<Pairing>.None,
+    group_pick: Option<GroupPick> = Option<GroupPick>.None,
+    unpair_confirm: bool = false,
+    msg: Option<Notice> = Option<Notice>.None,
+    browser: Option<Browser> = Option<Browser>.None,
+    /// Where the browser was last.
+    last_dir: Option<str> = Option<str>.None,
+    /// The track names this eta-tui sent, for the playlist panel.
+    queue: Vec<str>,
+}
+
+pub fn App.new(move socket: str, move cwd: str, now: u64) -> App {
+    App { socket, cwd, status: Answer.Lost("not polled yet"), started: now, level: std.VecDeque.new<u64>(), queue: [] }
+}
+
+priv fn ask(socket: str, cmd: str) -> Answer needs { Link } {
+    try { Answer.Reply(Link.ask(socket, cmd)?) } catch { Refused { why } => Answer.Lost(why) }
+}
+
+pub fn App.reply(app: App) -> Option<view std.json.Value> { match app.status { .Reply(v) => .Some(v), .Lost(_) => .None } }
+
+priv fn App.num(app: App, k: str) -> Option<f64> { if app.reply() is .Some(v) { num(v, k) } else { .None } }
+
+/// The sender's cycle; a receiver knows its stream's, else the default.
+pub fn App.cycle_us(app: App) -> u32 {
+    let .Some(v) = app.reply() else { return 500 }
+    let c = num(v, "cycle_us") ?? num2(v, "stream", "cycle_us") ?? 500.0
+    if c >= 125.0 { c.to_u32() } else { 500 }
+}
+
+/// The receiver's buffer level, and the smallest it can do.
+pub fn App.buffer_us(app: App) -> u32 { ((app.num("buffer_ms") ?? 50.0) * 1000.0).round().to_u32() }
+pub fn App.buffer_min_us(app: App) -> u32 { ((app.num("buffer_min_ms") ?? 10.0) * 1000.0).round().to_u32() }
+
+/// The rate sizes are counted at: what plays, or what the sender is set to while nothing does. None for a DSD file (its
+/// bits aren't samples of that kind) and when it isn't known.
+pub fn App.rate(app: App) -> Option<u32> {
+    let .Some(v) = app.reply() else { return .None }
+    if (num2(v, "player", "dsd_rate") ?? 0.0) > 0.0 || txt2(v, "stream", "format").starts_with("DSD") { return .None }
+    let r = (num(v, "rate") ?? num2(v, "stream", "rate") ?? 0.0).to_u32()
+    if r > 0 { .Some(r) } else { .None }
+}
+
+/// The levels on offer, and the one picked.
+pub fn App.buffer_rows(app: App, sel: u32) -> Vec<(u32, str)> {
+    let min = app.buffer_min_us()
+    let rows: Vec<(u32, str)> = []
+    let listed = false
+    for b in BUFFERS {
+        if b.0 > sel && !listed { rows.push((sel, "")); listed = true }   // stepped to, or set elsewhere
+        if b.0 == sel { listed = true }
+        rows.push((b.0, if b.0 < min { "not with this receiver" } else { b.1.clone() }))
+    }
+    if !listed { rows.push((sel, "")) }
+    rows
+}
+
+pub fn App.sender(app: App) -> bool { if app.reply() is .Some(v) { sget(v, "role") == "sender" } else { app.was_sender } }
+
+/// What the other side is called, for prompts.
+pub fn App.other(app: App) -> str { if app.sender() { "receiver" } else { "sender" } }
+
+pub fn App.poll(mut app: App) needs { Link, std.sys.Clock } {
+    app.was_sender = app.sender()
+    app.status = ask(app.socket, "status")
+    let sender = app.sender()
+    let level = 0.0
+    if app.reply() is .Some(v) {
+        let c = if sender { "rx" } else { "counters" }
+        let playing = txt(v, "state") == "STREAMING" && (!sender || (if v.get_view("rx") is .Some(rx) { on(rx, "output_running") } else { false }))
+        let count = (num2(v, c, "gaps") ?? 0.0) + (num2(v, c, "underruns") ?? 0.0)
+        level = if sender { num(v, "level_ms") ?? 0.0 } else { num2(v, "stream", "buffered_ms") ?? 0.0 }
+        let t = (std.sys.Clock.now() - app.started).to_f64() / 1000000000.0
+        app.track.update(app.buffer_us(), app.cycle_us(), playing, count, t)
+    }
+    app.finish_default()
+    if app.level.len() == HISTORY { let _ = app.level.pop_front() }
+    app.level.push_back((level * 10.0).to_u64())
+    let due = if app.pairing is .Some(p) { std.sys.Clock.now() - p.last >= SECOND } else { false }
+    if due { app.refresh_peers() }
+}
+
+/// SPEC 11.5: does the sender move to another receiver by itself? None: a sender without the setting, or a receiver.
+pub fn App.auto_switch(app: App) -> Option<bool> {
+    let .Some(v) = app.reply() else { return .None }
+    let .Some(x) = v.get_view("auto_switch") else { return .None }
+    x.as_bool()
+}
+
+/// The cycle setting; `cycle_us` is the stream's, which an older receiver may have refused.
+pub fn App.cycle_setting(app: App) -> u32 { (app.num("cycle_setting_us") ?? 500.0).to_u32() }
+
+pub fn App.current_default(app: App) -> Option<u64> {
+    for i in 0..DEFAULTS.len() {
+        if DEFAULTS[i].buffer == app.buffer_us() && DEFAULTS[i].cycle == app.cycle_setting() { return .Some(i) }
+    }
+    .None
+}
+
+priv fn App.done(mut app: App, move text: str) { app.msg = .Some(Notice { text: move text, bad: false }) }
+priv fn App.failed(mut app: App, move text: str) { app.msg = .Some(Notice { text: move text, bad: true }) }
+
+pub fn App.set_default(mut app: App, i: u64) needs { Link, std.sys.Clock } {
+    let name = DEFAULTS[i].name.clone()
+    let buffer = DEFAULTS[i].buffer
+    let cycle = DEFAULTS[i].cycle
+    app.want_cycle = .Some(Want { buffer, cycle, since: std.sys.Clock.now() })
+    app.done("${name}: ${ms(buffer)} ms buffer, ${ms(cycle)} ms sends (a playing stream restarts)")
+    if app.buffer_us() != buffer && ask(app.socket, "rx buffer ${ms(buffer)}") is .Lost(e) {
+        app.want_cycle = .None
+        app.failed("${name}: ${e}")
+    }
+    app.poll()
+}
+
+priv fn App.finish_default(mut app: App) needs { Link, std.sys.Clock } {
+    let .Some(want) = app.want_cycle else { return }
+    if app.buffer_us() == want.buffer {
+        app.want_cycle = .None
+        if app.cycle_setting() != want.cycle && ask(app.socket, "cycle ${want.cycle}") is .Lost(e) { app.failed("cycle ${want.cycle}: ${e}") }
+    } else if std.sys.Clock.now() - want.since > 5 * SECOND {
+        app.want_cycle = .None
+        app.failed("The receiver didn't take the ${ms(want.buffer)} ms buffer; nothing else was changed.")
+    }
+}
+
+/// On quitting: a default just chosen gets its cycle too, or the new buffer would stay with the old one. 5 s at most.
+pub fn App.settle(mut app: App) needs { Link, std.sys.Clock, std.sys.Stdio } {
+    if app.want_cycle is .None { return }
+    while app.want_cycle is .Some(_) {
+        std.sys.Clock.sleep(std.time.millis(200))
+        app.poll()
+    }
+    if app.msg is .Some(m) && m.bad { std.sys.Stdio.eprintln("eta-tui: ${m.text}") }
+}
+
+/// eta play is running (the sender's status has a player object).
+priv fn App.playing(app: App) -> bool { if app.reply() is .Some(v) { field(v, "player") is .Some(_) } else { false } }
+
+/// The row that plays in the list this eta-tui sent. None: another program's list, as the count or the track's name says.
+pub fn App.queue_row(app: App, p: std.json.Value) -> Option<u64> {
+    let .Some(index) = num(p, "index") else { return .None }
+    let .Some(count) = num(p, "count") else { return .None }
+    let first: u64 = if std.os.target() is .MacOs { 1 } else { 0 }   // etad counts from 1
+    let at = index.to_u64()
+    if at < first || at - first >= app.queue.len() || count.to_u64() != app.queue.len() { return .None }
+    let track = sget(p, "track")   // etad cuts a long one, maybe within a letter: "?"
+    while track.ends_with("?") { track = std.text.strip_suffix(track, "?") ?? "" }
+    if app.queue[at - first].starts_with(track) { .Some(at - first) } else { .None }
+}
+
+pub fn App.open_pairing(mut app: App) needs { Link, std.sys.Clock } {
+    app.pairing = .Some(Pairing { peers: Answer.Lost("loading"), last: std.sys.Clock.now() })
+    app.refresh_peers()
+}
+
+pub fn App.refresh_peers(mut app: App) needs { Link, std.sys.Clock } {
+    let .Some(p) = std.mem.take(mut app.pairing) else { return }
+    p.peers = ask(app.socket, "peers")
+    if p.sel.len() == 0 {
+        let rows = devices(p.peers)
+        if !rows.is_empty() { p.sel = rows[0].id.clone() }
+    }
+    p.last = std.sys.Clock.now()
+    app.pairing = .Some(move p)
+}
+
+/// A row of the pairing popup.
+pub struct Device { id: str, name: str, detail: str, status: str, last_seen: Option<f64> }
+
+/// The pairing popup's rows: devices heard lately, then paired senders not heard lately (a receiver pairs up to
+/// `max_paired` senders), so each can be unpaired.
+pub fn devices(peers: Answer) -> Vec<Device> {
+    let rows: Vec<Device> = []
+    let .Reply(v) = peers else { return rows }
+    for x in items(v, "seen") {
+        rows.push(Device { id: sget(x, "id"), name: sget(x, "name"), detail: sget(x, "detail"), status: sget(x, "status"), last_seen: num(x, "last_seen_s") })
+    }
+    for x in items(v, "paired_all") {
+        let id = sget(x, "id")
+        let known = false
+        for r in rows { if r.id == id { known = true } }
+        if !known { rows.push(Device { id, name: sget(x, "name"), detail: "not heard lately", status: "paired", last_seen: num(x, "last_seen_s") }) }
+    }
+    rows
+}
+
+pub fn App.open_picker(mut app: App) needs { Link } {
+    match ask(app.socket, "interfaces") {
+        .Reply(v) => {
+            let all = items(v, "interfaces")
+            let mode = "auto"
+            if v.get_view("mode") is .Some(m) { mode = m.as_str() ?? "auto" }
+            let sel: u64 = 0
+            if mode != "auto" {
+                for i in 0..all.len() { if sel == 0 && sget(all[i], "name") == mode { sel = i + 1 } }
+            }
+            app.picker = .Some(Picker { mode, items: all, sel })
+        }
+        .Lost(why) => app.failed("interfaces: ${why}"),
+    }
+}
+
+/// The receiver's DACs: from its own `outputs`, or for a sender from the receiver's CAPS (SPEC 1.5), switched with SET.
+pub fn App.open_outputs(mut app: App) needs { Link } {
+    let all: Vec<std.json.Value> = []
+    if app.sender() {
+        if app.reply() is .Some(v) { all = items(v, "rx_outputs") }
+        if all.is_empty() {
+            app.failed("the receiver lists no devices (an older receiver, or not connected)")
+            return
+        }
+    } else {
+        match ask(app.socket, "outputs") {
+            .Reply(v) => all = items(v, "outputs"),
+            .Lost(why) => {
+                app.failed("outputs: ${why}")
+                return
+            }
+        }
+    }
+    let sel: u64 = 0
+    let ticked: Vec<str> = []
+    for i in 0..all.len() {
+        let k = all.len() - 1 - i
+        if on(all[k], "current") { sel = k }
+    }
+    for lead in [true, false] {   // those in use now, leader first
+        for x in all {
+            if (on(x, "in_use") || on(x, "current")) && on(x, "leader") == lead { ticked.push(sget(x, "id")) }
+        }
+    }
+    app.outputs = .Some(Outputs { items: all, sel, ticked })
+}
+
+/// The group picker (revision 1.9 senders): members, then receivers heard lately.
+pub fn App.open_group(mut app: App) needs { Link } {
+    let pick = Option<GroupPick>.None
+    if app.reply() is .Some(v) && grouping(v) {
+        let peers = match ask(app.socket, "peers") { .Reply(p) => move p, .Lost(_) => std.json.Value.Null }
+        pick = .Some(GroupPick.open(v, peers))
+    }
+    if pick is .None { app.failed("this sender has no groups (older than revision 1.9)") } else { app.group_pick = move pick }
+}
+
+priv fn App.run(mut app: App, cmd: str, done: str) needs { Link, std.sys.Clock } {
+    match ask(app.socket, cmd) {
+        .Reply(_) => app.done(done.clone()),
+        .Lost(why) => app.failed("${cmd}: ${why}"),
+    }
+    app.poll()
+    if app.pairing is .Some(_) { app.refresh_peers() }
+}
+
+/// Start playing files (eta-tui play, or the browser); the playlist panel shows them.
+pub fn App.play(mut app: App, files: Vec<str>, start: u64) needs { Link, std.sys.Clock, std.sys.Process } {
+    let went: Result<str, Refused> = try play_files(app.socket, app.cwd, files, start)
+    match move went {
+        .Ok(text) => {
+            app.queue = [file_name(f) for f in files]
+            app.done(move text)
+        }
+        .Err(e) => app.failed(e.why.clone()),
+    }
+    app.poll()
+}
+
+priv fn App.seek(mut app: App, by: f64) needs { Link, std.sys.Clock } {
+    let pos = if app.reply() is .Some(v) { num2(v, "player", "position_s") ?? 0.0 } else { 0.0 }
+    let to = std.num.max<f64>(pos + by, 0.0)
+    app.run("play seek ${fixed(to, 1)}", clock(to.to_u64()))
+}
+
+/// The keys that act, as `terminal` codes them: what a key types, or `KEY_*`.
+priv fn up(c: u32) -> bool { c == terminal.KEY_UP || c == 'k' }
+priv fn down(c: u32) -> bool { c == terminal.KEY_DOWN || c == 'j' }
+priv fn closes(c: u32) -> bool { c == terminal.KEY_ESCAPE || c == 'q' }
+priv fn yes(c: u32) -> bool { c == 'y' || c == 'Y' }
+
+/// One row up or down in a list of `n`.
+priv fn moved(sel: u64, n: u64, c: u32) -> u64 {
+    if up(c) { sel.saturating_sub(1) } else if down(c) { std.num.min<u64>(sel + 1, n.saturating_sub(1)) } else { sel }
+}
+
+/// Returns true to quit. An open popup takes every key.
+pub fn App.key(mut app: App, c: u32) -> bool needs { Link, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if app.unpair_confirm {
+        app.unpair_confirm = false
+        if yes(c) { app.run("unpair", if app.sender() { "unpaired: the next receiver to answer HELLO pairs" } else { "unpaired: the next sender to say HELLO pairs" }) }
+    } else if std.mem.take(mut app.browser) is .Some(b) { app.browser_key(move b, c) }
+    else if std.mem.take(mut app.pairing) is .Some(p) { app.pairing_key(move p, c) }
+    else if std.mem.take(mut app.group_pick) is .Some(g) { app.group_key(move g, c) }
+    else if app.default_pick is .Some(sel) { app.default_key(sel, c) }
+    else if app.cycle_pick is .Some(sel) { app.cycle_key(sel, c) }
+    else if app.buffer_pick is .Some(sel) { app.buffer_key(sel, c) }
+    else if std.mem.take(mut app.outputs) is .Some(o) { app.outputs_key(move o, c) }
+    else if std.mem.take(mut app.picker) is .Some(p) { app.picker_key(move p, c) }
+    else { return app.main_key(c) }
+    false
+}
+
+priv fn App.browser_key(mut app: App, move b: Browser, c: u32) needs { Link, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let last = b.items.len().saturating_sub(1)
+    let play = Option<Playing>.None
+    if closes(c) {
+        app.last_dir = .Some(b.dir.clone())
+        return
+    }
+    if c == terminal.KEY_PAGE_UP { b.sel = b.sel.saturating_sub(10) }
+    else if c == terminal.KEY_PAGE_DOWN { b.sel = std.num.min<u64>(b.sel + 10, last) }
+    else if c == terminal.KEY_HOME { b.sel = 0 }
+    else if c == terminal.KEY_END { b.sel = last }
+    else if c == terminal.KEY_BACKSPACE || c == terminal.KEY_LEFT || c == 'h' { b.up() }
+    else if c == terminal.KEY_RIGHT || c == 'l' { if b.on_dir() { let _ = b.enter() } }
+    else if c == terminal.KEY_ENTER { play = b.enter() }
+    else if c == 'a' { play = .Some(Playing { files: b.all(), start: 0 }) }
+    else { b.sel = moved(b.sel, b.items.len(), c) }
+    if play is .Some(p) {
+        app.last_dir = .Some(b.dir.clone())
+        app.play(p.files, p.start)
+    } else {
+        app.browser = .Some(move b)
+    }
+}
+
+priv fn App.pairing_key(mut app: App, move p: Pairing, c: u32) needs { Link, std.sys.Clock } {
+    let cmd = ""
+    let done = ""
+    let asked = p.confirm is .Some(_) || p.unpair_one is .Some(_)
+    if std.mem.take(mut p.confirm) is .Some(id) {
+        if yes(c) { cmd = "pair ${id}"; done = "paired with ${id}" }
+    } else if std.mem.take(mut p.unpair_one) is .Some(id) {
+        if yes(c) { cmd = "unpair ${id}"; done = "unpaired ${id}" }
+    }
+    if !asked {
+        if closes(c) { return }
+        let rows = devices(p.peers)
+        let at = Option<u64>.None   // None: it left the list, and nothing is marked
+        for i in 0..rows.len() { if at is .None && rows[i].id == p.sel { at = .Some(i) } }
+        if (up(c) || down(c)) && !rows.is_empty() {
+            p.sel = rows[if at is .Some(i) { moved(i, rows.len(), c) } else { 0u64 }].id.clone()
+        } else if c == 'u' {
+            app.unpair_confirm = true
+        } else if c == 'm' && app.auto_switch() is .Some(now) {
+            let to = if now { "off" } else { "on" }
+            cmd = "autoswitch ${to}"
+            done = "moving to another receiver by itself: ${to}"
+        } else if c == terminal.KEY_ENTER && at is .Some(i) {
+            let id = rows[i].id.clone()
+            if rows[i].status == "refused" { p.confirm = .Some(id) }
+            else if rows[i].status != "paired" { cmd = "pair ${id}"; done = "paired with ${id}" }
+            else if !app.sender() { p.unpair_one = .Some(id) }   // a receiver keeps several senders: unpair just this one
+        }
+    }
+    app.pairing = .Some(move p)
+    if cmd.len() > 0 { app.run(cmd, done) }
+}
+
+priv fn App.group_key(mut app: App, move g: GroupPick, c: u32) needs { Link, std.sys.Clock } {
+    if closes(c) { return }
+    if c == terminal.KEY_ENTER {
+        let cmd = g.command()
+        app.run(cmd, if cmd == "group" { "one receiver, as before groups" } else { "${cmd} (the first leads)" })
+        return
+    }
+    if c == ' ' { g.toggle() } else { g.sel = moved(g.sel, g.rows.len(), c) }
+    app.group_pick = .Some(move g)
+}
+
+priv fn App.default_key(mut app: App, sel: u64, c: u32) needs { Link, std.sys.Clock } {
+    app.default_pick = if closes(c) || c == terminal.KEY_ENTER { .None } else { .Some(moved(sel, DEFAULTS.len(), c)) }
+    if c == terminal.KEY_ENTER { app.set_default(sel) }
+}
+
+priv fn App.cycle_key(mut app: App, sel: u64, c: u32) needs { Link, std.sys.Clock } {
+    app.cycle_pick = if closes(c) || c == terminal.KEY_ENTER { .None } else { .Some(moved(sel, CYCLES.len(), c)) }
+    if c == terminal.KEY_ENTER {
+        let us = CYCLES[sel].0
+        app.want_cycle = .None
+        app.run("cycle ${us}", "send cycle ${us} us (a playing stream restarts)")
+    }
+}
+
+priv fn App.buffer_key(mut app: App, sel: u32, c: u32) needs { Link, std.sys.Clock } {
+    let cycle = app.cycle_us()
+    let min = app.buffer_min_us()
+    if closes(c) {
+        app.buffer_pick = .None
+    } else if up(c) || down(c) {
+        let next = sel
+        for b in app.buffer_rows(sel) { if up(c) && b.0 < sel || down(c) && b.0 > sel && next == sel { next = b.0 } }
+        app.buffer_pick = .Some(next)
+    } else if c == terminal.KEY_LEFT || c == terminal.KEY_RIGHT {
+        app.buffer_pick = .Some(buffer_step(sel, cycle, min, c == terminal.KEY_RIGHT))
+    } else if c == terminal.KEY_ENTER {
+        if fit_warning(sel, cycle, min) is .Some(w) && w.never { return }   // the picture says why
+        app.buffer_pick = .None
+        app.want_cycle = .None
+        let size = ms(sel)
+        app.run(if app.sender() { "rx buffer ${size}" } else { "buffer ${size}" }, "buffer ${size} ms (the stream restarts at the new level)")   // the Mac asks the receiver
+    }
+}
+
+priv fn App.outputs_key(mut app: App, move o: Outputs, c: u32) needs { Link, std.sys.Clock } {
+    if closes(c) { return }
+    let id = if o.sel < o.items.len() { sget(o.items[o.sel], "id") } else { "" }
+    if c == ' ' && o.sel < o.items.len() {   // tick or untick; the first ticked leads
+        let at = Option<u64>.None
+        for k in 0..o.ticked.len() { if o.ticked[k] == id { at = .Some(k) } }
+        if at is .Some(k) { let _ = try o.ticked.remove(k) } else if o.ticked.len() < 4 { o.ticked.push(id) }
+    } else if c == terminal.KEY_ENTER && !o.items.is_empty() {
+        let ids = if o.ticked.is_empty() { id } else { std.text.join(o.ticked, " ") }   // nothing ticked: the selected row alone
+        app.run(if app.sender() { "rx output ${ids}" } else { "output ${ids}" }, "output: ${ids}")   // the Mac asks the receiver
+        return
+    } else {
+        o.sel = moved(o.sel, o.items.len(), c)
+    }
+    app.outputs = .Some(move o)
+}
+
+priv fn App.picker_key(mut app: App, move p: Picker, c: u32) needs { Link, std.sys.Clock } {
+    if std.mem.take(mut p.confirm) is .Some(name) {
+        if yes(c) { app.run("interface ${name}", "switched to ${name} (experimental)") } else { app.picker = .Some(move p) }
+        return
+    }
+    if closes(c) { return }
+    if c == terminal.KEY_ENTER {
+        if p.sel == 0 {
+            app.run("interface auto", "automatic: wired first, then Wi-Fi")
+            return
+        }
+        let name = sget(p.items[p.sel - 1], "name")
+        if sget(p.items[p.sel - 1], "kind") != "wifi" {
+            app.run("interface ${name}", "switched to ${name}")
+            return
+        }
+        p.confirm = .Some(name)
+    }
+    p.sel = moved(p.sel, p.items.len() + 1, c)
+    app.picker = .Some(move p)
+}
+
+priv fn App.main_key(mut app: App, c: u32) -> bool needs { Link, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if closes(c) { return true }
+    if app.status is .Lost(_) { return false }   // not connected, as the screen says
+    if app.sender() && app.sender_key(c) { return false }
+    if c == 'o' { app.open_outputs() }
+    else if c == 'b' { app.buffer_pick = .Some(app.buffer_us()) }
+    else if c == 'p' { app.open_pairing() }
+    else if c == 'u' { app.unpair_confirm = true }
+    false
+}
+
+/// The keys only a sender has; whether `c` was one.
+priv fn App.sender_key(mut app: App, c: u32) -> bool needs { Link, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if app.playing() {   // eta play's controls (bit-perfect player)
+        if c == ' ' { app.run("play toggle", "pause/resume"); return true }
+        if c == '>' || c == '.' { app.run("play next", "next track"); return true }
+        if c == '<' || c == ',' { app.run("play prev", "previous track"); return true }
+        if c == 'x' { app.run("play stop", "stopped"); return true }
+        if c == terminal.KEY_LEFT { app.seek(-10.0); return true }
+        if c == terminal.KEY_RIGHT { app.seek(10.0); return true }
+    }
+    if c == 'i' { app.open_picker() }
+    else if c == 'f' {
+        let dir = app.last_dir.clone() ?? ""
+        app.browser = .Some(Browser.open(if dir.len() > 0 && is_dir(dir) { dir } else { start_dir() }))
+    }
+    else if c == 'c' {
+        let cur = app.cycle_setting()
+        let at: u64 = 1
+        for i in 0..CYCLES.len() {
+            if CYCLES[i].0 >= cur { at = i; break }
+        }
+        app.cycle_pick = .Some(at)
+    }
+    else if c == 'd' { app.default_pick = .Some(app.current_default() ?? 0) }
+    else if c == 'g' { app.open_group() }
+    else if c == 's' {   // the sender's mode: normal -> priority -> standby -> normal
+        let mode = if app.reply() is .Some(v) { sget(v, "sender_mode") } else { "" }
+        if mode == "priority" { app.run("sender standby", "sender: standby (nothing is sent)") }
+        else if mode == "standby" { app.run("sender normal", "sender: normal (idles when silent)") }
+        else { app.run("sender priority", "sender: priority (always ready, more CPU)") }
+    }
+    else { return false }
+    true
+}

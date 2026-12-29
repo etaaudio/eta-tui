@@ -1,0 +1,101 @@
+/// Reading replies, and the number and column formats Rust's `format!` gives.
+/// SPDX-License-Identifier: MIT
+///
+/// Replies stay `std.json.Value`s, so null and unknown fields need no special handling: a missing value shows as "—".
+namespace eta_tui
+
+pub fn field(v: std.json.Value, k: str) -> Option<view std.json.Value> {
+    let .Some(x) = v.get_view(k) else { return .None }
+    if x.is_null() { return .None }
+    .Some(x)
+}
+
+pub fn field2(v: std.json.Value, a: str, b: str) -> Option<view std.json.Value> {
+    let .Some(x) = v.get_view(a) else { return .None }
+    let .Some(y) = x.get_view(b) else { return .None }
+    if y.is_null() { return .None }
+    .Some(y)
+}
+
+pub fn num(v: std.json.Value, k: str) -> Option<f64> { if field(v, k) is .Some(x) { x.as_f64() } else { .None } }
+pub fn num2(v: std.json.Value, a: str, b: str) -> Option<f64> { if field2(v, a, b) is .Some(x) { x.as_f64() } else { .None } }
+
+/// True only for a field that is `true`.
+pub fn on(v: std.json.Value, k: str) -> bool { if v.get_view(k) is .Some(x) { x.as_bool() ?? false } else { false } }
+
+pub fn sget(v: std.json.Value, k: str) -> str { if v.get_view(k) is .Some(x) { x.as_str() ?? "" } else { "" } }
+
+/// The items of a list field; none when it isn't a list.
+pub fn items(v: std.json.Value, k: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v.get_view(k) is .Some(x) && x.is_array() {
+        for i in 0..x.len() { if x.at_view(i) is .Some(y) { out.push(y.to_owned()) } }
+    }
+    out
+}
+
+/// A field as display text: "—" when missing, null or empty.
+pub fn txt(v: std.json.Value, k: str) -> str { shown(field(v, k)) }
+pub fn txt2(v: std.json.Value, a: str, b: str) -> str { shown(field2(v, a, b)) }
+
+priv fn shown(x: Option<view std.json.Value>) -> str {
+    let .Some(v) = x else { return "—" }
+    match v {
+        .Str(value) => if value.len() == 0 { "—" } else { value.clone() },
+        .Bool(value) => if value { "yes" } else { "no" },
+        .Number(value) => {
+            let t = value.text
+            let whole = true
+            for i in 0..t.len() { if t.byte(i) == '.' || t.byte(i) == 'e' || t.byte(i) == 'E' { whole = false } }
+            if whole { t.clone() } else { fixed(v.as_f64() ?? 0.0, 1) }
+        }
+        _ => v.encode(),
+    }
+}
+
+/// `{:.n}`
+pub fn fixed(x: f64, n: u64) -> str { std.text.fmt_f64_fixed_ties_even(x, n) }
+
+/// `{:+.n}`
+pub fn signed(x: f64, n: u64) -> str {
+    let s = fixed(x, n)
+    if s.starts_with("-") { s } else { "+${s}" }
+}
+
+/// `{}` of an f64: "1.5", "20"
+pub fn plain(x: f64) -> str {
+    let s = "${x}"
+    if s.ends_with(".0") { std.text.strip_suffix(s, ".0") ?? "" } else { s }
+}
+
+/// `{:<w}`
+pub fn left(s: str, w: u64) -> str {
+    let out = ""
+    std.text.push_pad_end(mut out, s, w, SPACE)
+    out
+}
+
+/// `{:>w}`
+pub fn right(s: str, w: u64) -> str {
+    let out = ""
+    std.text.push_pad_start(mut out, s, w, SPACE)
+    out
+}
+
+/// `{:<w.w}`
+pub fn cell(s: str, w: u64) -> str {
+    if s.char_count() <= w { return left(s, w) }
+    let out = ""
+    let n: u64 = 0
+    for c in s.chars() {
+        if n == w { break }
+        out.push_char(c)
+        n += 1
+    }
+    out
+}
+
+/// "3:07"
+pub fn clock(s: u64) -> str { "${s / 60}:${two(s % 60)}" }
+
+pub fn two(n: u64) -> str { if n < 10 { "0${n}" } else { "${n}" } }

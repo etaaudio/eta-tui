@@ -1,0 +1,99 @@
+/// One frame without a terminal: as text, or as an SVG picture (README screenshots: `--svg out.svg`).
+/// SPDX-License-Identifier: MIT
+namespace eta_tui
+
+priv const CELL_W: f64 = 9.0
+priv const CELL_H: f64 = 19.0
+
+/// A terminal colour as SVG hex (a dark-theme palette).
+priv fn hex(c: terminal.Color, front: bool) -> str {
+    match c {
+        .Default => if front { "#d4d4d4" } else { "#1e1e1e" },
+        .Ansi { idx } => match idx {
+            0 => "#000000",
+            1 | 9 => "#f14c4c",
+            2 | 10 => "#23d18b",
+            3 | 11 => "#e5c07b",
+            4 | 12 => "#3b8eea",
+            5 | 13 => "#d670d6",
+            6 | 14 => "#29b8db",
+            7 => "#cccccc",
+            8 => "#7a7a7a",
+            _ => "#f0f0f0",
+        },
+        _ => "#aaaaaa",
+    }
+}
+
+/// The text of a cell; the second half of a wide character is a space in the default colours.
+priv fn cell_shown(g: terminal.Grid, x: u64, y: u64) -> (str, terminal.Style) {
+    let s = terminal.cell_text(g, x, y)
+    if s.len() == 0 { (" ", PLAIN) } else { (s, terminal.cell_style(g, x, y)) }
+}
+
+/// The frame's rows as text, without trailing spaces.
+pub fn frame_text(g: terminal.Grid) -> str {
+    let out = ""
+    for y in 0..g.rows {
+        let row = ""
+        for x in 0..g.cols { row.push(cell_shown(g, x, y).0) }
+        out.push(row.trim_end())
+        out.push("\n")
+    }
+    out
+}
+
+pub fn frame_svg(g: terminal.Grid) -> str {
+    let w = plain(g.cols.to_f64() * CELL_W + 24.0)
+    let h = plain(g.rows.to_f64() * CELL_H + 24.0)
+    let o = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"${w}\" height=\"${h}\" viewBox=\"0 0 ${w} ${h}\">\n"
+    o.push("<rect width=\"100%\" height=\"100%\" rx=\"8\" fill=\"#1e1e1e\"/>\n")
+    o.push("<g font-family=\"Menlo, Consolas, 'DejaVu Sans Mono', monospace\" font-size=\"15\" xml:space=\"preserve\">\n")
+    for y in 0..g.rows {
+        let py = 12.0 + y.to_f64() * CELL_H
+        let x: u64 = 0
+        while x < g.cols {
+            let from = x
+            let run = ""
+            let (_, style) = cell_shown(g, x, y)
+            while x < g.cols {
+                let (s, next) = cell_shown(g, x, y)
+                if next != style { break }
+                run.push(s)
+                x += 1
+            }
+            let px = 12.0 + from.to_f64() * CELL_W
+            if style.bg != terminal.Color.Default {
+                o.push("<rect x=\"${plain(px)}\" y=\"${plain(py)}\" width=\"${plain((x - from).to_f64() * CELL_W)}\" height=\"${plain(CELL_H)}\" fill=\"${hex(style.bg, false)}\"/>\n")
+            }
+            if run.trim().len() == 0 { continue }
+            // one x per character: every glyph on the terminal grid, whatever the font's own width
+            let xs = ""
+            for i in 0..run.char_count() {
+                if i > 0 { xs.push(" ") }
+                xs.push(fixed(px + i.to_f64() * CELL_W, 1))
+            }
+            let text = run.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            let weight = if terminal.attr_has(style.attr, terminal.ATTR_BOLD) { " font-weight=\"bold\"" } else { "" }
+            o.push("<text x=\"${xs}\" y=\"${plain(py + CELL_H * 0.75)}\" fill=\"${hex(style.fg, true)}\"${weight}>${text}</text>\n")
+        }
+    }
+    o.push("</g>\n</svg>\n")
+    o
+}
+
+pub fn print_frame(app: App, svg: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let g = terminal.new_grid(110, 24)
+    draw(mut g, app)
+    if svg is .Some(path) {
+        try { std.sys.write_text(path, frame_svg(g))? } catch {
+            e => {
+                std.sys.Stdio.eprintln("Error: ${os_text(e)}")
+                return 1
+            }
+        }
+        return 0
+    }
+    let _ = try std.sys.Stdio.write_out_no_sigpipe(frame_text(g))   // the reader went away (`| head`): not an error
+    0
+}

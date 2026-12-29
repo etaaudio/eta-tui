@@ -1,0 +1,46 @@
+namespace eta_tui
+
+priv fn reply(s: str) -> std.json.Value { std.json.Value.parse(s) ?? std.json.Value.Null }
+
+priv fn sync_text(s: str) -> str { if receiver_line(reply(s)) is .Some(l) { l[1].text.clone() } else { "none" } }
+
+test "parses groups and older replies" {
+    let st = reply("{\"ok\":true,\"role\":\"sender\",\"group\":[
+        {\"select\":\"den-rx\",\"id\":\"a1b2c3d4e5f60718\",\"name\":\"den-rx\",\"dac\":\"Modius\",\"state\":\"STREAMING\",\"role\":\"leader\",\"lag_ms\":51.2,\"sync_error_us\":0,\"slips\":0,\"gaps\":0,\"underruns\":0,\"last_error\":null},
+        {\"select\":\"0badc0de\",\"id\":null,\"name\":\"\",\"dac\":\"\",\"state\":\"DISCOVERING\",\"role\":\"waiting\",\"lag_ms\":null,\"sync_error_us\":null,\"slips\":3,\"gaps\":1,\"underruns\":0,\"last_error\":\"busy\"}]}")
+    let m = members(st)
+    assert m.len() == 2
+    assert member_text(m[0]).starts_with("den-rx               leader")
+    let t = member_text(m[1])
+    assert t.starts_with("0badc0de") && t.contains("sync           —") && t.contains("slips 3") && t.ends_with("  busy")
+    // one receiver, and an older sender
+    assert members(reply("{\"group\":null}")).is_empty() && grouping(reply("{\"group\":null}"))
+    assert !grouping(reply("{\"role\":\"sender\"}"))
+    // receiver sync: a follower, a leader, an older receiver
+    assert sync_text("{\"sync\":{\"role\":\"follower\",\"lag_ns\":51200000,\"slips\":4,\"target_ns\":51200012,\"error_ns\":-12}}").contains("follower, -0.0 µs, 4 slips")
+    assert sync_text("{\"sync\":{\"role\":\"leader\",\"lag_ns\":51200000,\"slips\":0,\"target_ns\":null,\"error_ns\":null}}").contains("leader, lag 51.200 ms")
+    assert sync_text("{\"sync\":null}") == "none" && sync_text("{}") == "none"
+}
+
+test "picks members then seen, and builds the command" {
+    let peers = reply("{\"ok\":true,\"paired\":{\"id\":\"a1b2c3d4e5f60718\",\"name\":\"den-rx\"},
+        \"group\":[{\"id\":\"a1b2c3d4e5f60718\",\"name\":\"den-rx\"}],
+        \"seen\":[{\"id\":\"a1b2c3d4e5f60718\",\"mac\":\"\",\"name\":\"den-rx\",\"detail\":\"Modius\",\"status\":\"paired\",\"last_seen_s\":0.2},
+                 {\"id\":\"0badc0de00000001\",\"mac\":\"\",\"name\":\"kitchen\",\"detail\":\"\",\"status\":\"available\",\"last_seen_s\":1.0},
+                 {\"id\":\"02:00:00:00:00:3f\",\"mac\":\"02:00:00:00:00:3f\",\"name\":\"attic\",\"detail\":\"\",\"status\":\"available\",\"last_seen_s\":3.0}]}")
+    let p = GroupPick.open(reply("{\"group\":null}"), peers)
+    assert p.rows.len() == 3
+    assert p.command() == "group a1b2c3d4e5f60718"
+    p.sel = 2
+    p.toggle()
+    assert p.command() == "group a1b2c3d4e5f60718,attic"   // an address is no DEVICE_ID: by name
+    p.sel = 0
+    p.toggle()
+    assert p.command() == "group attic"
+    p.toggle()
+    assert p.command() == "group attic,a1b2c3d4e5f60718"
+    p.order.clear()
+    assert p.command() == "group"
+    // an older sender's peers: no group, seen rows with pairing fields
+    assert GroupPick.open(reply("{}"), std.json.Value.Null).rows.is_empty()
+}

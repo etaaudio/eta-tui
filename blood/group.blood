@@ -1,0 +1,217 @@
+/// Multi-receiver groups (revision 1.9): the sender plays to several receivers in sync, the first one leading the clock.
+/// `eta-tui group`, key g, and the sync lines.
+/// SPDX-License-Identifier: MIT
+///
+/// Every field is optional: an older sender has no "group" in its status, an older receiver no "sync".
+namespace eta_tui
+
+/// The members in a sender's `status`: empty for one receiver (`"group": null`) or an older sender.
+pub fn members(status: std.json.Value) -> Vec<std.json.Value> { items(status, "group") }
+
+/// This sender takes `group` (revision 1.9): its status has the "group" key, even when null.
+pub fn grouping(status: std.json.Value) -> bool { status.get_view("group") is .Some(_) }
+
+/// What `group` takes for a receiver: its DEVICE_ID in hex (8 digits at least), else its name.
+pub fn selector(id: str, name: str) -> str {
+    let hex = true
+    for i in 0..id.len() { if !std.text.is_ascii_hexdigit(id.byte(i)) { hex = false } }
+    if id.len() >= 8 && hex || name.len() == 0 { id.clone() } else { name.clone() }
+}
+
+/// A member's name as shown: its NAME, else what it was picked by.
+priv fn label(m: std.json.Value) -> str {
+    let n = sget(m, "name")
+    if n.len() == 0 { sget(m, "select") } else { n }
+}
+
+/// The sync error against the leader, µs, with its colour: within the CI's 100 µs green, 1 ms yellow.
+priv fn sync_error(m: std.json.Value) -> (str, terminal.Color) {
+    let .Some(e) = num(m, "sync_error_us") else { return ("—", DARK_GRAY) }
+    let far = std.f64.abs(e)
+    let color = if sget(m, "role") == "leader" { DARK_GRAY } else if far <= 100.0 { GREEN } else if far <= 1000.0 { YELLOW } else { RED }
+    ("${signed(e, 1)} µs", color)
+}
+
+priv fn role_color(r: str) -> terminal.Color {
+    if r == "leader" { GREEN } else if r == "follower" { CYAN } else { YELLOW }
+}
+
+priv fn last_error(m: std.json.Value) -> Option<str> {
+    if m.get_view("last_error") is .Some(e) { e.as_str() } else { Option<str>.None }
+}
+
+/// One member as a line of text (`eta-tui group`).
+pub fn member_text(m: std.json.Value) -> str {
+    let sync = right(sync_error(m).0, 11)
+    let s = "${left(label(m), 20)} ${left(txt(m, "role"), 9)} ${left(txt(m, "state"), 11)} sync ${sync}  slips ${txt(m, "slips")}"
+    s.push("  gaps ${txt(m, "gaps")}  underruns ${txt(m, "underruns")}")
+    if last_error(m) is .Some(e) { s.push("  ${e}") }
+    s
+}
+
+/// The sender view's Group box: a row per member.
+pub fn draw_group(mut g: terminal.Grid, area: Rect, all: Vec<std.json.Value>) {
+    let gray = fg(DARK_GRAY)
+    let lines: Vec<Vec<Span>> = []
+    for m in all {
+        let role = sget(m, "role")
+        let state = sget(m, "state")
+        let (sync, color) = sync_error(m)
+        let row: Vec<Span> = [
+            raw("${cell(label(m), 20)} "),
+            styled(left(role, 9), fg(role_color(role))),
+            styled(left(state, 12), fg(state_color(state))),
+            styled("sync ", gray),
+            styled(right(sync, 11), fg(color)),
+            styled("  slips ", gray),
+            raw(left(txt(m, "slips"), 6)),
+            styled("gaps ", gray),
+            raw(left(txt(m, "gaps"), 4)),
+            styled("underruns ", gray),
+            raw(txt(m, "underruns")),
+        ]
+        if last_error(m) is .Some(e) { row.push(styled("  ${e}", fg(RED))) }
+        lines.push(move row)
+    }
+    let a = draw_boxed(mut g, area, "Group, beta (${all.len()} receivers, the leader sets the clock; g to change)")
+    draw_lines(mut g, a, lines)
+}
+
+/// The receiver's sync line (its `status` "sync"), when it is in a group.
+pub fn receiver_line(v: std.json.Value) -> Option<Vec<Span>> {
+    let .Some(s) = field(v, "sync") else { return .None }
+    let role = sget(s, "role")
+    let slips = txt(s, "slips")
+    let color = GREEN
+    let text = "${role}, ${slips} slips"
+    if num(s, "error_ns") is .Some(e) {
+        text = "${role}, ${signed(e / 1000.0, 1)} µs, ${slips} slips"
+        let far = std.f64.abs(e)
+        color = if far > 1000000.0 { RED } else if far > 100000.0 { YELLOW } else { GREEN }
+    } else if num(s, "lag_ns") is .Some(l) {
+        text = "${role}, lag ${fixed(l / 1000000.0, 3)} ms, ${slips} slips"
+    }
+    .Some([styled(left("sync", 12), fg(DARK_GRAY)), styled(move text, fg(color))])
+}
+
+/// A receiver to pick: what `group` takes for it, and how it shows.
+pub struct Receiver { select: str, name: str, id: str }
+
+/// The group picker (key g): members first, ticked in order, then receivers heard lately (the `peers` "seen" rows).
+pub struct GroupPick {
+    rows: Vec<Receiver>,
+    /// Ticked rows, in the order ticked: the first leads.
+    order: Vec<u64>,
+    sel: u64 = 0,
+}
+
+/// From the sender's `status` and `peers` replies.
+pub fn GroupPick.open(status: std.json.Value, peers: std.json.Value) -> GroupPick {
+    let rows: Vec<Receiver> = []
+    for m in members(status) { rows.push(Receiver { select: sget(m, "select"), name: label(m), id: sget(m, "id") }) }
+    if rows.is_empty() {   // one receiver: the paired one, ticked, so ticking another makes a group it leads
+        for p in items(peers, "group") { rows.push(heard(p)) }
+    }
+    let order = [i for i in 0..rows.len()]
+    for p in items(peers, "seen") {
+        let id = sget(p, "id")
+        let name = sget(p, "name")
+        let known = false
+        for r in rows { if id.len() > 0 && r.id == id || name.len() > 0 && r.name == name { known = true } }
+        if !known { rows.push(heard(p)) }
+    }
+    GroupPick { rows, order }
+}
+
+priv fn heard(p: std.json.Value) -> Receiver {
+    let id = sget(p, "id")
+    let name = sget(p, "name")
+    Receiver { select: selector(id, name), name, id }
+}
+
+/// Where the row is among the ticked ones.
+priv fn GroupPick.tick(p: GroupPick, row: u64) -> Option<u64> {
+    for k in 0..p.order.len() { if p.order[k] == row { return .Some(k) } }
+    .None
+}
+
+pub fn GroupPick.toggle(mut p: GroupPick) {
+    if p.tick(p.sel) is .Some(k) { let _ = try p.order.remove(k) }
+    else if p.sel < p.rows.len() { p.order.push(p.sel) }
+}
+
+/// The `group` command for the ticked rows; none ticked: one receiver, as before groups.
+pub fn GroupPick.command(p: GroupPick) -> str {
+    if p.order.is_empty() { return "group" }
+    let chosen: Vec<str> = []
+    for i in p.order { chosen.push(p.rows[i].select.clone()) }
+    "group ${std.text.join(chosen, ",")}"
+}
+
+pub fn draw_group_pick(mut g: terminal.Grid, p: GroupPick, msg: Option<Notice>) {
+    let gray = fg(DARK_GRAY)
+    let lines: Vec<Vec<Span>> = []
+    if p.rows.is_empty() { lines.push(line("(no receivers heard in the last 60 s)", gray)) }
+    for i in 0..p.rows.len() {
+        let sel = i == p.sel
+        let base = if sel { MARKED } else { PLAIN }
+        let tick = match p.tick(i) { .Some(k) => if k == 0 { "[1] leads" } else { "[${k + 1}]" }, .None => "[ ]" }
+        let name = p.rows[i].name.clone()
+        lines.push([
+            styled("${if sel { "▶" } else { "·" }} ${left(tick, 10)}", base),   // not a space: the popup trims leading whitespace
+            styled("${cell(if name.len() == 0 { "(unknown)" } else { name }, 26)} ", base),
+            styled(p.rows[i].id.clone(), if sel { base } else { gray }),
+        ])
+    }
+    lines.push(blank_line())
+    if msg is .Some(m) { lines.push(line(m.text.clone(), fg(if m.bad { RED } else { GREEN }))) }
+    lines.push(line("↑↓ move   space tick (the first ticked leads)   Enter set   Esc close", gray))
+    lines.push(line("Nothing ticked: one receiver. Followers slip frames to stay in sync.", gray))
+    popup(mut g, 84, lines.len() + 2, "Group (beta): play to these receivers in sync", lines)
+}
+
+priv fn say(s: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("${s}\n") }
+
+/// `eta-tui group [<receiver>,...]`: show the group, or set it. Returns the exit code.
+pub fn group_cli(socket: str, args: Vec<str>) -> u8 needs { Link, std.sys.Stdio } {
+    let chosen: Vec<str> = []
+    let off = false
+    for a in args {
+        if a == "--off" { off = true }
+        for s in std.text.split(a, ",") { if s.trim().len() > 0 { chosen.push(s.trim()) } }
+    }
+    if off || !chosen.is_empty() {
+        let cmd = if off { "group" } else { "group ${std.text.join(chosen, ",")}" }
+        try { let _ = Link.ask(socket, cmd)? } catch {
+            Refused { why } => {
+                std.sys.Stdio.eprintln("eta-tui: ${cmd}: ${why}")
+                return 1
+            }
+        }
+        if off { say("one receiver (the paired one), as before groups"); return 0 }
+        let lead = chosen.remove(0) ?? ""
+        say("group: ${lead} (leads), then ${if chosen.is_empty() { "no others" } else { std.text.join(chosen, ", ") }}")
+        return 0
+    }
+    let status = try { Link.ask(socket, "status")? } catch {
+        Refused { why } => {
+            std.sys.Stdio.eprintln("eta-tui: ${why}")
+            return 1
+        }
+    }
+    if !grouping(status) {
+        std.sys.Stdio.eprintln("eta-tui: this sender has no groups (older than revision 1.9, or a receiver's socket)")
+        return 1
+    }
+    let m = members(status)
+    if m.is_empty() { say("one receiver: ${txt(status, "receiver")}") }
+    for x in m { say(member_text(x)) }
+    let peers = try { Link.ask(socket, "peers")? } catch { Refused { .. } => return 0 }
+    let pick = GroupPick.open(status, peers)   // the rows past the members: heard, not in the group
+    if pick.rows.len() > pick.order.len() { say("also heard (add with eta-tui group <first>,<second>,...):") }
+    for i in pick.order.len()..pick.rows.len() {
+        let name = pick.rows[i].name.clone()
+        say("  ${left(if name.len() == 0 { "(unknown)" } else { name }, 20)} ${pick.rows[i].select}")
+    }
+    0
+}

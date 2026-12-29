@@ -1,0 +1,38 @@
+namespace eta_tui
+
+/// Answers one command on `listener`, in two pieces, or closes without a word when there is no answer.
+priv fn serve(listener: std.os.Fd, answer: str) -> str needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Unix.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    let got = std.bytes.Bytes.with_capacity(64)
+    while !(std.text.from_utf8_lossy(got.view_of()).ends_with("\n")) { let _ = std.sys.Net.recv(fd, mut got)? }
+    if answer.len() > 0 {
+        std.sys.Net.send(fd, answer[0..5])?
+        std.sys.Net.send(fd, answer[5..answer.len()])?
+    }
+    std.text.from_utf8_lossy(got.view_of())
+}
+
+priv fn talk(path: str, listener: std.os.Fd, answer: str) -> (str, str) needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.tasks.Tasks } {
+    scope {
+        let server: std.tasks.Task<str, std.tasks.NoError> = fork { serve(listener, answer) ?? "failed" }
+        let heard = provide { Link.Live } { try { Link.ask(path, "status")?.encode() } catch { Refused { why } => why } }
+        (std.tasks.Task.join<str, std.tasks.NoError>(move server).ok() ?? "failed", heard)
+    }
+}
+
+test "one line out, one line back, over a real socket" {
+    provide { std.os.Libc, std.sys.Host } { provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let root = std.os.temp_dir("/tmp", "eta_tui")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+        let path = std.path.join(root, "s")
+        let listener = std.sys.Unix.listen(path, 4)?
+        defer std.sys.Net.close_quiet(move listener)
+        assert talk(path, listener, "{\"ok\":true,\"rate\":96000}\n") == ("status\n", "{\"ok\":true,\"rate\":96000}")
+        assert talk(path, listener, "{\"ok\":false,\"error\":\"busy\"}\n").1 == "busy"
+        assert talk(path, listener, "{\"rate\":1}\n").1 == "reply without \"ok\": true"
+        assert talk(path, listener, "").1 == "bad reply: EOF while parsing a value at line 1 column 0"
+        let nobody = provide { Link.Live } { try { Link.ask("${root}/none", "status")?.encode() } catch { Refused { why } => why } }
+        assert nobody == "${root}/none: No such file or directory (os error 2)"
+    } }
+}

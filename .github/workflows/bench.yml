@@ -1,0 +1,26 @@
+name: Benchmark
+# macOS minutes cost ten times Linux ones: only when the benchmark or this file changes, or by hand.
+on:
+  workflow_dispatch:
+  push:
+    branches-ignore: [main]
+    paths: [bench/bench.py, .github/workflows/bench.yml]
+permissions:
+  contents: read
+jobs:
+  macos-arm64:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/blood
+      - run: python3 bench/bench.py build bench/out
+      - run: python3 bench/bench.py run bench/out bench/out/results.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: results
+          path: |
+            bench/out/results.json
+            bench/out/build.json
+      - name: Where the time goes (not a measurement)
+        run: python3 bench/profile.py bench/out

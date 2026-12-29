@@ -1,0 +1,25 @@
+namespace eta_tui
+
+test "gathers folders in name order and skips the rest" {
+    provide { std.sys.MemFs } {
+        for f in ["02 two.flac", "01 one.FLAC", "cover.jpg", ".03 hidden.flac", "b disc/01 a.dsf", ".hidden/x.wav"] {
+            std.sys.Fs.make_dir_all(std.path.parent("/lib/${f}")?)?
+            std.sys.write_text("/lib/${f}", "x")?
+        }
+        assert gather(["/lib"]) == ["/lib/01 one.FLAC", "/lib/02 two.flac", "/lib/b disc/01 a.dsf"]
+        let b = Browser.open("/lib")
+        b.sel = 1   // "02 two.flac"
+        let .Some(p) = b.enter() else { return assert false }
+        assert p.files.len() == 2 && p.start == 1
+        b.sel = 2
+        assert b.enter() is .None && b.dir == "/lib/b disc"
+        b.up()
+        assert b.dir == "/lib" && b.sel == 2   // back on the folder it came from
+    }
+}
+
+test "paths go out absolute" {
+    assert absolute("/work", "a.flac") == "/work/a.flac"
+    assert absolute("/work", "./b//c.flac") == "/work/b/c.flac"
+    assert absolute("/work", "/music/d.flac") == "/music/d.flac"
+}

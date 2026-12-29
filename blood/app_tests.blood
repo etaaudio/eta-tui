@@ -1,0 +1,324 @@
+namespace eta_tui
+
+priv fn js(s: str) -> std.json.Value { std.json.Value.parse(s) ?? std.json.Value.Null }
+
+priv fn fresh() -> App { App.new("eta.sock", "/", 0) }
+
+priv fn with(s: str) -> App {
+    let app = fresh()
+    app.status = Answer.Reply(js(s))
+    app
+}
+
+/// Everything drawn on `cols` x `rows`, row after row.
+priv fn painted(cols: u64, rows: u64, paint: (mut terminal.Grid) -> ()) -> str {
+    let g = terminal.new_grid(cols, rows)
+    paint(mut g)
+    let s = ""
+    for y in 0..rows { for x in 0..cols {
+        let c = terminal.cell_text(g, x, y)
+        s.push(if c.len() == 0 { " " } else { c })
+    } }
+    s
+}
+
+/// The first `n` characters after the first ▶, without the spaces between.
+priv fn marked(s: str, n: u64) -> Option<str> {
+    let at = (try s.find("▶")).ok() ?? return .None
+    let rest = s[at + "▶".len()..s.len()].trim()
+    .Some(rest[0..n].clone())
+}
+
+/// What a fake sender or receiver holds, and what it was told.
+struct Fake {
+    said: str = "",
+    buffer: f64 = 0.35,
+    cycle: f64 = 125.0,
+    /// The buffer asked for, and how many statuses later it is there.
+    next: Option<f64> = Option<f64>.None,
+    wait: u64 = 0,
+    /// The ids heard, the last heard first.
+    ids: str = "a b",
+}
+
+/// The test's side of a fake.
+service Desk {
+    fn said() -> str;
+    fn hears(ids: str);
+}
+
+priv fn with_fake(state: std.sync.Shared<std.sync.Mutex<Fake>>, cmd: str, answer: (mut Fake, str) -> str) -> std.json.Value fails { Refused } {
+    let reply = std.sync.Shared.with_mutex<Fake, str>(state, { mut f: Fake => answer(mut f, cmd) })
+    accept(js(reply))?
+}
+priv fn fake_said(state: std.sync.Shared<std.sync.Mutex<Fake>>) -> str { std.sync.Shared.with_mutex<Fake, str>(state, { mut f: Fake => f.said.clone() }) }
+priv fn fake_hears(state: std.sync.Shared<std.sync.Mutex<Fake>>, ids: str) { std.sync.Shared.with_mutex<Fake, ()>(state, { mut f: Fake => { f.ids = ids.clone() } }) }
+
+/// A sender as strict as eta-send and etad: it refuses a cycle over half the buffer, and the receiver answers a buffer later.
+priv fn strict_sender(mut f: Fake, cmd: str) -> str {
+    let ok = true
+    if cmd.starts_with("rx buffer ") {
+        f.next = .Some(std.num.parse_f64(std.text.strip_prefix(cmd, "rx buffer ") ?? "") ?? 0.0)
+        f.wait = 3
+    } else if cmd.starts_with("cycle ") {
+        let c = std.num.parse_f64(std.text.strip_prefix(cmd, "cycle ") ?? "") ?? 0.0
+        ok = 2.0 * c <= f.buffer * 1000.0
+        if ok { f.cycle = c }
+    } else if f.next is .Some(b) {
+        if f.wait == 0 { f.buffer = b; f.next = .None } else { f.wait -= 1 }
+    }
+    "{\"ok\":${ok},\"error\":\"refused\",\"role\":\"sender\",\"buffer_ms\":${f.buffer},\"buffer_min_ms\":0.35,\"cycle_us\":${f.cycle},\"cycle_setting_us\":${f.cycle}}"
+}
+
+priv fn hearing_receiver(mut f: Fake, cmd: str) -> str {
+    if cmd.starts_with("pair ") { f.said.push("${cmd}\n") }
+    let seen = std.text.join([ "{\"id\":\"${id}\",\"name\":\"${id}\",\"status\":\"available\"}" for id in std.text.split(f.ids, " ") ], ",")
+    "{\"ok\":true,\"seen\":[${seen}]}"
+}
+
+/// Nothing answers at "/nowhere".
+priv fn plain_sender(mut f: Fake, cmd: str) -> str {
+    if cmd != "status" { f.said.push("${cmd}\n") }
+    "{\"ok\":true,\"role\":\"sender\",\"buffer_ms\":20,\"rx_outputs\":[{\"id\":\"hw:1\",\"current\":true}]}"
+}
+
+layer Link.Strict: Link, Desk {
+    let state: std.sync.Shared<std.sync.Mutex<Fake>> = std.sync.Shared.new_mutex<Fake>(Fake {})
+    fn ask(_socket: str, cmd: str) -> std.json.Value fails { Refused } { with_fake(state, cmd, strict_sender)? }
+    fn said() -> str { fake_said(state) }
+    fn hears(ids: str) { fake_hears(state, ids) }
+}
+layer Link.Hearing: Link, Desk {
+    let state: std.sync.Shared<std.sync.Mutex<Fake>> = std.sync.Shared.new_mutex<Fake>(Fake {})
+    fn ask(_socket: str, cmd: str) -> std.json.Value fails { Refused } { with_fake(state, cmd, hearing_receiver)? }
+    fn said() -> str { fake_said(state) }
+    fn hears(ids: str) { fake_hears(state, ids) }
+}
+layer Link.Plain: Link, Desk {
+    let state: std.sync.Shared<std.sync.Mutex<Fake>> = std.sync.Shared.new_mutex<Fake>(Fake {})
+    fn ask(socket: str, cmd: str) -> std.json.Value fails { Refused } {
+        if socket.starts_with("/nowhere") { fail Refused { why: "${socket}: No such file or directory (os error 2)" } }
+        with_fake(state, cmd, plain_sender)?
+    }
+    fn said() -> str { fake_said(state) }
+    fn hears(ids: str) { fake_hears(state, ids) }
+}
+
+priv fn told(s: str) -> str { if banner(js(s)) is .Some(b) { b.text.clone() } else { "" } }
+
+test "a switch is told after problems" {
+    assert banner(js("{\"receiver\":\"Lyte-OS\",\"last_error\":null,\"switched_from\":null}")) is .None
+    assert told("{\"receiver\":\"Lyte-OS\",\"switched_from\":\"Beta-OS\"}") == "switched to Lyte-OS: Beta-OS is gone"
+    assert told("{\"receiver\":\"Lyte-OS\",\"last_error\":\"busy\",\"switched_from\":\"Beta-OS\"}") == "busy"
+    assert told("{\"receiver\":\"Lyte-OS\",\"notice\":\"Using ETA's default settings: 20 ms, 0.5 ms\"}") == "Using ETA's default settings: 20 ms, 0.5 ms"
+}
+
+/// What 20 ms is in samples while `s` is the status.
+priv fn samples_at(s: str) -> str { samples(20_000, with(s).rate()) }
+
+test "samples follow the rate" {
+    assert fresh().rate() is .None
+    assert samples_at("{\"rate\":44100,\"player\":null}") == "882 samples"
+    assert samples_at("{\"rate\":192000,\"player\":{\"rate\":192000,\"dsd_rate\":0}}") == "3840 samples"
+    assert samples_at("{\"rate\":176400,\"player\":{\"dsd_rate\":2822400,\"dop\":true}}") == ""
+    assert samples_at("{\"rate\":0}") == ""
+    assert samples_at("{\"role\":\"receiver\",\"stream\":{\"format\":\"S32_LE\",\"rate\":96000}}") == "1920 samples"
+    assert samples_at("{\"role\":\"receiver\",\"stream\":{\"format\":\"DSD_U32_BE\",\"rate\":88200}}") == ""
+    assert samples_at("{\"role\":\"receiver\",\"stream\":null}") == ""
+    assert samples(250, .Some(44_100)) == "11 samples"
+    assert samples(500_000, .Some(768_000)) == "384000 samples"
+    for b in BUFFERS { assert !b.1.contains("samples") }   // a fixed count is wrong at other rates
+}
+
+priv fn never(us: u32, cycle: u32, min: u32) -> bool { if fit_warning(us, cycle, min) is .Some(x) { x.never } else { false } }
+
+test "sizes fit the cycles" {
+    for us in [12_000u32, 24_000, 48_000, 96_000] {
+        let listed = false
+        for b in BUFFERS { if b.0 == us { listed = true } }
+        assert listed
+        for c in CYCLES { assert fits(us, c.0) }
+    }
+    assert buffer_step(20_000, 3000, 10_000, true) == 21_000
+    assert buffer_step(20_000, 3000, 10_000, false) == 18_000
+    assert buffer_step(20_000, 250, 10_000, true) == 21_000
+    assert buffer_step(500_000, 250, 10_000, true) == 500_000
+    assert buffer_step(10_000, 4000, 10_000, false) == 10_000
+    assert buffer_step(10_000, 250, 10_000, false) == 10_000
+    assert buffer_step(10_000, 250, 1000, false) == 9750
+    assert buffer_step(1000, 250, 1000, false) == 1000
+    assert buffer_step(2000, 1000, 1000, false) == 2000
+    assert block_sends(24_000, 2000) == 1 && block_sends(96_000, 250) == 12 && block_sends(20_000, 3000) == 1
+
+    assert fit_warning(24_000, 3000, 10_000) is .None && fit_warning(375, 125, 350) is .None
+    let .Some(w) = fit_warning(20_000, 3000, 10_000) else { return assert false }
+    assert !w.never && w.why.contains("6.7 sends") && w.why.contains("18 or 21 ms fits")
+    assert never(1500, 1000, 1000) && never(350, 250, 350) && !never(350, 125, 350)
+    let .Some(small) = fit_warning(350, 125, 10_000) else { return assert false }
+    assert small.why.contains("smallest buffer is 10 ms")
+
+    for us in [500u32, 1500, 20_000, 96_000, 500_000] {
+        for c in CYCLES {
+            for rate in [Option<u32>.None, .Some(44_100), .Some(768_000)] {
+                let v = buffer_view(us, c.0, 500, rate, 1)
+                assert v.len() == (if rate is .Some(_) { 4u64 } else { 3u64 })
+                for l in v { assert line_width(l) <= 94 }
+                let want = if us >= 2 * c.0 { YELLOW } else { RED }
+                for i in 1..v[1].len() { assert v[1][i].style.fg == want }
+            }
+        }
+    }
+    assert ms(1500) == "1.5" && ms(20_000) == "20"
+    for i in 1..BUFFERS.len() { assert BUFFERS[i - 1].0 < BUFFERS[i].0 }
+}
+
+priv fn verdict_and_keys(s: str) -> bool { s.contains("Esc close") && (s.contains("✓") || s.contains("Uneven:") || s.contains("Too small") || s.contains("⚠")) }
+
+/// The verdict and the keys stay on an 80 x 24 terminal, whatever size and cycle.
+test "pickers fit 80 columns" {
+    for i in 0..CYCLES.len() {
+        let c = CYCLES[i].0
+        let app = with("{\"role\":\"sender\",\"cycle_us\":${c},\"cycle_setting_us\":${c},\"buffer_ms\":20,\"buffer_min_ms\":1,\"packets_per_cycle\":2,\"rate\":768000}")
+        assert verdict_and_keys(painted(80, 24, { mut g => draw_cycle_pick(mut g, app, i) }))
+        for b in BUFFERS { assert verdict_and_keys(painted(80, 24, { mut g => draw_buffer_pick(mut g, app, b.0) })) }
+        for k in 0..DEFAULTS.len() {
+            let s = painted(80, 24, { mut g => draw_default_pick(mut g, app, k) })
+            assert s.contains("Esc close") && s.contains(DEFAULTS[k].note)
+        }
+    }
+}
+
+priv fn pairing_page(status: str) -> str {
+    let app = with(status)
+    let p = Pairing { peers: Answer.Reply(js("{}")), last: 0 }
+    painted(80, 24, { mut g => draw_pairing(mut g, app, p) })
+}
+
+test "auto switch shows when the sender has it" {
+    let there = pairing_page("{\"role\":\"sender\",\"auto_switch\":true}")
+    assert there.contains("by itself") && there.contains("m to change") && there.contains("is gone: on ")
+    let off = pairing_page("{\"role\":\"sender\",\"auto_switch\":false}")
+    assert off.contains("by itself") && off.contains("m to change") && off.contains("is gone: off ")
+    let older = pairing_page("{\"role\":\"sender\"}")
+    assert !older.contains("by itself") && !older.contains("m to change") && older.contains("Esc close")
+}
+
+test "a default sets both" {
+    provide { std.sys.Host } { provide { Link.Strict, std.sys.Clock.Test } {
+        let app = fresh()
+        app.poll()
+        assert app.current_default() is .None
+        for i in [0u64, 1, 0, 1] {
+            app.set_default(i)
+            for _ in 0..6 { app.poll() }
+            assert app.current_default() == .Some(i) && app.want_cycle is .None
+            assert app.msg is .Some(m) && !m.bad
+        }
+        app.want_cycle = .Some(Want { buffer: 50_000, cycle: 500, since: std.sys.Clock.now() })   // the receiver never takes it
+        std.sys.Clock.sleep(std.time.millis(6000))
+        app.poll()
+        assert app.want_cycle is .None && app.current_default() == .Some(1)
+        assert app.msg is .Some(m) && m.bad
+        app.set_default(0)
+        assert app.key('q') && app.want_cycle is .Some(_)   // quit at once
+        app.settle()
+        app.poll()
+        assert app.current_default() == .Some(0)
+    } }
+}
+
+priv fn mark(app: App) -> Option<str> {
+    if app.pairing is .Some(p) { marked(painted(100, 24, { mut g => draw_pairing(mut g, app, p) }), 1) } else { .None }
+}
+
+/// The receiver lists whoever it heard last first, each second anew: the mark stays with the device, not with the row.
+test "the mark stays with its device" {
+    provide { std.sys.Host } { provide { Link.Hearing } {
+        let app = fresh()
+        app.poll()
+        app.open_pairing()
+        assert mark(app) == .Some("a")
+        Desk.hears("b a")
+        app.refresh_peers()
+        assert mark(app) == .Some("a")
+        for c in [terminal.KEY_ENTER, terminal.KEY_UP, terminal.KEY_ENTER] { let _ = app.key(c) }
+        assert Desk.said() == "pair a\npair b\n"
+        Desk.hears("a c")   // b left: its mark goes with it, and doesn't move to a device nobody chose
+        app.refresh_peers()
+        assert mark(app) is .None
+        let _ = app.key(terminal.KEY_ENTER)
+        assert Desk.said() == "pair a\npair b\n"
+        for _ in 0..2 { let _ = app.key(terminal.KEY_DOWN) }
+        assert mark(app) == .Some("c")
+    } }
+}
+
+/// Two polls while nothing answers; it is back before the next one.
+priv fn away(mut app: App) needs { Link, std.sys.Clock } {
+    let there = std.mem.replace(mut app.socket, "/nowhere/eta.sock")
+    app.poll()
+    app.poll()
+    app.socket = there
+}
+
+/// Nothing answers while a sender's service starts again. What was opened before still goes to a sender, and no key does
+/// anything until it is back.
+test "a sender that starts again stays one" {
+    provide { std.sys.Host } { provide { Link.Plain } {
+        let app = fresh()
+        app.poll()
+        for open in "bo".chars() {
+            let _ = app.key(open)
+            away(mut app)
+            assert app.status is .Lost(_)
+            let _ = app.key(terminal.KEY_ENTER)
+        }
+        assert Desk.said() == "rx buffer 20\nrx output hw:1\n"
+        let _ = app.key('u')
+        away(mut app)
+        assert painted(100, 24, { mut g => draw(mut g, app) }).contains("Forget the paired receiver? The next receiver")
+        let _ = app.key('n')
+        for k in "sgfcdipobu".chars() { let _ = app.key(k) }
+        assert Desk.said() == "rx buffer 20\nrx output hw:1\n"
+        assert app.browser is .None && app.cycle_pick is .None && app.buffer_pick is .None && !app.unpair_confirm
+        assert app.key('q')
+    } }
+}
+
+priv fn playlist_page(i: u64, count: u64, track: str) -> Option<str> {
+    let index = i + (if std.os.target() is .MacOs { 1u64 } else { 0u64 })
+    let app = with("{\"role\":\"sender\",\"player\":{\"state\":\"playing\",\"track\":\"${track}\",\"index\":${index},\"count\":${count}}}")
+    app.queue = ["01 one.flac", "02 two.flac"]
+    let s = painted(100, 24, { mut g => draw(mut g, app) })
+    assert s.contains("Playlist (2 tracks)") != s.contains("buffer, last 30 s")
+    assert s.contains("  ${i + 1}/${count} ")
+    marked(s, 14)
+}
+
+/// Another program may play as many tracks as this eta-tui sent: its list isn't known, so none is shown.
+test "the playlist is the one sent from here" {
+    assert playlist_page(0, 2, "01 one.flac") == .Some("1  01 one.flac")
+    assert playlist_page(1, 2, "02 two.flac") == .Some("2  02 two.flac")
+    assert playlist_page(1, 2, "02 t?") == .Some("2  02 two.flac")   // etad cuts a long name, maybe within a letter
+    assert playlist_page(0, 2, "Blue Shift.flac") is .None
+    assert playlist_page(1, 2, "01 one.flac") is .None
+    assert playlist_page(0, 3, "01 one.flac") is .None
+}
+
+test "playback colours" {
+    assert play_forecast(20_000, 500) == 0 && play_forecast(2_000, 500) == 3 && play_forecast(2_000, 250) == 2
+    assert play_forecast(500_000, 4000) == 0 && play_forecast(350, 125) == 3 && play_forecast(1_000, 1000) == 3 && play_forecast(12_000, 3000) == 1
+    let t = PlayTrack {}
+    for s in 0..11 { t.update(2_000, 250, true, 7.0, s.to_f64()) }
+    assert t.level(2_000, 250) == 2   // the start isn't counted; not 20 s yet: the forecast
+    for s in 11..24 { t.update(2_000, 250, true, 7.0, s.to_f64()) }
+    assert t.level(2_000, 250) == 0 && t.level(2_000, 500) == 3   // 20 s clean: the receiver knows better, for this pair
+    t.update(2_000, 250, true, 8.0, 24.0)
+    assert t.level(2_000, 250) == 1   // a gap shows at once
+    t.update(2_000, 250, true, 300.0, 25.0)
+    assert t.level(2_000, 250) == 3
+    t.update(2_000, 250, false, 0.0, 26.0)
+    assert t.level(2_000, 250) == 0
+    t.update(5_000, 125, true, 0.0, 27.0)
+    assert t.level(5_000, 125) == 2 && t.level(1_000, 1000) == 3
+}

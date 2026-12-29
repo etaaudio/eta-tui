@@ -1,0 +1,177 @@
+/// eta-tui: live view of eta-rx (receiver), etad (Mac sender) or eta-send (Linux sender), from their status sockets
+/// (docs/status-socket.md), and a file player for the senders (`eta-tui play`, key f).
+/// SPDX-License-Identifier: MIT
+namespace eta_tui
+
+priv const RECEIVER_SOCKET: str = "/run/eta-rx/eta-rx.sock"
+
+priv fn default_socket() -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.os.target() is .MacOs { return "/var/run/eta/etad.sock" }
+    // Linux: the sender's socket where eta-send runs (the service's, or a user's own), else the receiver's
+    let own = if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(d) { "${d}/eta-send.sock" } else { "" }
+    for p in ["/run/eta-send/eta-send.sock", own] {
+        if p.len() > 0 && (std.sys.Fs.exists(p) ?? false) { return p.clone() }
+    }
+    RECEIVER_SOCKET.clone()
+}
+
+priv fn usage() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: eta-tui [--socket <path>] [play <files or folders>... | group [<receiver>,... | --off]] [--once | --once-picker | --once-pairing | --once-outputs | --once-buffer | --once-cycle | --once-group] [--svg <file>] [--wait <s>]
+  --svg <file>    save the frame as an SVG picture instead of printing it
+  --wait <s>      poll this long first, so the history graph has data
+  --once          print one frame as text and exit (for scripts and tests)
+  --once-picker   the same, with the output-path picker open (sender only)
+  --once-pairing  the same, with the pairing popup open
+  --once-outputs  the same, with the receiver's output (DAC) picker open
+  --once-buffer   the same, with the receiver's buffer level picker open
+  --once-cycle    the same, with the sender's cycle picker open
+  --once-group    the same, with the sender's group picker open
+  play <files or folders>  start playing them on this sender (FLAC, WAV, AIFF, DSF, DFF; folders
+                  play in name order, up to 200 tracks), then watch; f in the view picks files
+  group           show the receivers this sender plays to in sync: role, sync error, slips
+  group <a>,<b>   play to these receivers in sync (a NAME, or 8+ hex digits of the DEVICE_ID);
+                  the first leads the clock; g in the view picks them. group --off: one receiver
+  default socket: ${default_socket()}")
+    2
+}
+
+/// What the command line asks for.
+struct Options {
+    socket: str,
+    once: bool = false,
+    picker: bool = false,
+    pairing: bool = false,
+    outputs: bool = false,
+    buffer: bool = false,
+    cycle: bool = false,
+    group: bool = false,
+    svg: Option<str> = Option<str>.None,
+    wait: f64 = 0.0,
+    play: Option<Vec<str>> = Option<Vec<str>>.None,
+}
+
+/// A command line eta-tui doesn't take.
+struct BadUsage {}
+
+/// Up to `group`, whose arguments are its own: `rest` gets them.
+priv fn parse_args(args: Vec<str>, move socket: str, mut rest: Option<Vec<str>>) -> Options fails { BadUsage } {
+    let o = Options { socket }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "play" {
+            o.play = .Some([args[k].clone() for k in i..args.len()])
+            break
+        }
+        if a == "group" {
+            rest = .Some([args[k].clone() for k in i..args.len()])
+            break
+        }
+        if a == "--once" { o.once = true }
+        else if a == "--once-picker" { o.picker = true }
+        else if a == "--once-pairing" { o.pairing = true }
+        else if a == "--once-outputs" { o.outputs = true }
+        else if a == "--once-buffer" { o.buffer = true }
+        else if a == "--once-cycle" { o.cycle = true }
+        else if a == "--once-group" { o.group = true }
+        else {
+            if i == args.len() { fail BadUsage {} }
+            let value = args[i].clone()
+            i += 1
+            if a == "--socket" { o.socket = value }
+            else if a == "--svg" { o.svg = .Some(value); o.once = true }
+            else if a == "--wait" { o.wait = try { std.num.parse_f64(value)? } catch { _ => fail BadUsage {} } }
+            else { fail BadUsage {} }
+        }
+    }
+    o
+}
+
+priv fn wait_frame(mut app: App, seconds: f64) needs { Link, std.sys.Clock } {
+    let until = std.sys.Clock.now() + (seconds * 1000000000.0).to_u64()
+    while std.sys.Clock.now() < until {
+        std.sys.Clock.sleep(std.time.nanos(POLL_NS))
+        app.poll()
+    }
+}
+
+/// Polls and draws until a key quits. The terminal is restored on every way out.
+priv fn watch(mut app: App) -> bool needs { Link, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let h = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: false, probes: false })
+    if !h.is_tty() {
+        let _ = terminal.Host.close(move h)
+        return false
+    }
+    let size = h.size()
+    let screen = terminal.Screen.from_caps(terminal.caps_from_env(), ui.tokens.Theme.Dark, size.ws_col, size.ws_row)
+    let input = [0u8; 4096]
+    let last = h.now()
+    let frame: u64 = 0
+    let quit = false
+    while !quit {
+        terminal.clear(mut screen.grid)
+        draw(mut screen.grid, app)
+        frame += 1
+        let bytes = screen.present(frame)
+        if !h.show(mut screen, bytes) { break }
+        // standby: poll once a second, not 5 times
+        let standby = if app.reply() is .Some(v) { sget(v, "sender_mode") == "standby" } else { false }
+        let due = last + (if standby { 1_000_000_000 } else { POLL_NS })
+        let n = h.read(screen.wait_deadline(due), mut input)
+        if n < 0 { break }
+        if n > 0 { screen.keys_from_host(h) }
+        loop {
+            let ev = screen.read_event(input[0..n.to_u64()])
+            if ev is .None { break }
+            if ev is .Key { code, kind, .. } && kind == terminal.KEY_PRESS && !quit { quit = app.key(code) }
+        }
+        if !quit && h.now() >= due {
+            app.poll()
+            last = h.now()
+        }
+    }
+    let _ = terminal.Host.close(move h)
+    true
+}
+
+priv fn start() -> u8 needs { Link, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let group = Option<Vec<str>>.None
+    let o = try { parse_args(std.os.args(), default_socket(), mut group)? } catch { BadUsage { .. } => return usage() }
+    if group is .Some(rest) { return group_cli(o.socket, rest) }
+    if o.play is .Some(list) && list.is_empty() { return usage() }
+
+    let cwd = (try { provide { std.sys.FsSys } { std.sys.cwd()? } }).ok() ?? "."
+    let app = App.new(o.socket.clone(), cwd, std.sys.Clock.now())
+    app.poll()
+    if o.play is .Some(list) {
+        app.play(gather(list), 0)
+        if app.msg is .Some(m) && m.bad {   // nothing played: say why, as a command would
+            std.sys.Stdio.eprintln("eta-tui: ${m.text}")
+            return 1
+        }
+    }
+    wait_frame(mut app, o.wait)   // --wait: fill the history graph first
+
+    if o.once || o.picker || o.pairing || o.outputs || o.buffer || o.cycle || o.group {
+        if o.group { app.open_group() }
+        if o.buffer { let _ = app.key('b') }
+        if o.cycle { let _ = app.key('c') }
+        if o.outputs { app.open_outputs() }
+        if o.picker { app.open_picker() }
+        if o.pairing { app.open_pairing() }
+        // a picture shows where a real install connects, not a test socket
+        if o.svg is .Some(_) { app.socket = if app.sender() { default_socket() } else { RECEIVER_SOCKET.clone() } }
+        return print_frame(app, o.svg)
+    }
+    if !watch(mut app) {
+        std.sys.Stdio.eprintln("eta-tui: no terminal here; --once prints one frame")
+        return 1
+    }
+    app.settle()
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, Link.Live } { start() }
+}

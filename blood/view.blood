@@ -1,0 +1,484 @@
+/// The screens and popups.
+/// SPDX-License-Identifier: MIT
+namespace eta_tui
+
+priv const CYCLE_US: f64 = 500.0   // the default; the stream's own cycle_us wins (SPEC 1.6)
+priv const WIFI_WARNING: str = "Wi-Fi is experimental on ETA v1: higher latency, possible dropouts. The receiver may need `eta-rx --unpair` and `interface = wlan0`. Switch? (y/n)"
+priv const PAIR_NOTE: str = "ids are device IDs (an address for older devices); with key-based pairing they become key fingerprints"
+
+/// The sender's format line. A DSD file from eta play shows its own rate ("DSD256 @ 11289600 Hz, DoP"), not the
+/// 24-bit PCM rate DoP travels at; anything else shows the device format and rate. Then the wire format.
+priv fn format_line(v: std.json.Value, wire: str) -> str {
+    let to_wire = if wire != "—" { " → ${wire}" } else { "" }
+    let dsd = (num2(v, "player", "dsd_rate") ?? 0.0).to_u64()
+    if dsd > 0 {
+        let name = if dsd % 2822400 == 0 { "DSD${dsd / 44100}" } else { "DSD ${fixed(dsd.to_f64() / 1000000.0, 3)} MHz" }
+        let dop = if v.get_view("player") is .Some(p) { on(p, "dop") } else { false }
+        return "${name} @ ${dsd} Hz, ${if dop { "DoP" } else { "native" }}${to_wire}"
+    }
+    "${txt(v, "device_format")} @ ${txt(v, "rate")} Hz${to_wire}"
+}
+
+priv fn kv(k: str, move v: str) -> Vec<Span> { [key(k), raw(move v)] }
+priv fn key(k: str) -> Span { styled(left(k, 12), fg(DARK_GRAY)) }
+
+pub fn state_color(s: str) -> terminal.Color {
+    if s == "STREAMING" { GREEN }
+    else if s == "IDLE" || s == "READY" { CYAN }
+    else if s == "NO_DAC" || s == "UNPAIRED" || s == "DISCOVERING" || s == "PROBING" || s == "OPENING" || s == "CLOSING" { YELLOW }
+    else if s == "FAULT" { RED }
+    else { GRAY }
+}
+
+/// The line of the worst arrival in 1000 against the cycle: green within ±50 µs, yellow ±200, red beyond.
+priv fn timing_line(worst: Option<f64>, cycle: f64) -> Vec<Span> {
+    let value = raw("—")
+    if worst is .Some(x) {
+        let d = x - cycle
+        let far = std.f64.abs(d)
+        value = styled("${fixed(x, 0)} (${signed(d, 0)})", fg(if far <= 50.0 { GREEN } else if far <= 200.0 { YELLOW } else { RED }))
+    }
+    [key("timing"), raw("worst 1 in 1000: "), move value, raw(" µs")]
+}
+
+/// The buffer gauge: green near the target level, on a 0 to 2x target scale.
+priv fn draw_level(mut g: terminal.Grid, r: Rect, title: str, level: Option<f64>, target: f64) {
+    let .Some(m) = level else {
+        draw_gauge(mut g, r, title, DARK_GRAY, 0.0, "—")
+        return
+    }
+    let band = std.num.max<f64>(target * 0.2, 10.0)
+    let color = if m >= target - band && m <= target + band { GREEN } else if m > 10.0 { YELLOW } else { RED }
+    draw_gauge(mut g, r, title, color, std.num.min<f64>(std.num.max<f64>(m / (2.0 * target), 0.0), 1.0), "${fixed(m, 1)} ms")
+}
+
+priv fn draw_header(mut g: terminal.Grid, y: u64, who: str, state: str, move extra: str) {
+    draw_line(mut g, 0, y, g.cols, [
+        styled(" ${who} ", bold(PLAIN)),
+        styled(" ${state} ", terminal.style_fg_bg(BLACK, state_color(state))),
+        raw(move extra),
+    ])
+}
+
+priv fn draw_footer(mut g: terminal.Grid, y: u64, app: App, keys: str) {
+    if app.msg is .Some(m) {
+        draw_line(mut g, 0, y, g.cols, [styled(" ${keys}   ", fg(DARK_GRAY)), styled(m.text.clone(), fg(if m.bad { RED } else { GREEN }))])
+    } else {
+        draw_line(mut g, 0, y, g.cols, line(" ${keys}   ${app.socket}", fg(DARK_GRAY)))
+    }
+}
+
+/// One frame, on a cleared grid.
+pub fn draw(mut g: terminal.Grid, app: App) {
+    match app.status {
+        .Lost(why) => draw_disconnected(mut g, app.socket, why),
+        .Reply(v) => if app.sender() { draw_sender(mut g, app, v) } else { draw_receiver(mut g, app, v) },
+    }
+    if app.picker is .Some(p) { draw_picker(mut g, p) }
+    if app.browser is .Some(b) { draw_browser(mut g, b) }
+    if app.outputs is .Some(o) { draw_outputs(mut g, o) }
+    if app.buffer_pick is .Some(sel) { draw_buffer_pick(mut g, app, sel) }
+    if app.default_pick is .Some(sel) { draw_default_pick(mut g, app, sel) }
+    if app.cycle_pick is .Some(sel) { draw_cycle_pick(mut g, app, sel) }
+    if app.group_pick is .Some(p) { draw_group_pick(mut g, p, app.msg) }
+    if app.pairing is .Some(p) { draw_pairing(mut g, app, p) }
+    if app.unpair_confirm {
+        let text = if app.sender() { "Forget the paired receiver? The next receiver to answer HELLO pairs." } else { "Forget every paired sender? The next sender to say HELLO pairs." }
+        popup(mut g, 64, 6, "Unpair", [line(text, PLAIN), blank_line(), line("y = unpair, any other key = cancel", PLAIN)])
+    }
+}
+
+/// Plain-language verdict for the receiver view.
+priv fn receiver_verdict(v: std.json.Value) -> (str, terminal.Color) {
+    let state = txt(v, "state")
+    if state == "STREAMING" {
+        let running = if v.get_view("stream") is .Some(s) { on(s, "output_running") } else { false }
+        if !running { return ("starting: filling the buffer", YELLOW) }
+        let problems = (num2(v, "counters", "gaps") ?? 0.0) + (num2(v, "counters", "underruns") ?? 0.0) + (num2(v, "counters", "late") ?? 0.0)
+        if problems == 0.0 { return ("playing, no dropouts", GREEN) }
+        return ("playing, ${fixed(problems, 0)} glitch(es) since this stream started", YELLOW)
+    }
+    if state == "IDLE" { return ("ready, nothing playing", GREEN) }
+    if state == "UNPAIRED" { return ("no sender paired: press p, or start a sender", YELLOW) }
+    if state == "NO_DAC" { return ("no DAC: plug one in, or press o", RED) }
+    (state, DARK_GRAY)
+}
+
+priv fn draw_history(mut g: terminal.Grid, r: Rect, app: App) { draw_sparkline(mut g, r, "buffer, last 30 s", app.level, CYAN) }
+
+priv fn draw_receiver(mut g: terminal.Grid, app: App, v: std.json.Value) {
+    let at = rows(g.rows, [1, 9, 3])
+    let mid = rect(0, at[1].0, g.cols, at[1].1)
+    let gauge = rect(0, at[2].0, g.cols, at[2].1)
+    let spark = rect(0, at[3].0, g.cols, std.num.min<u64>(at[3].1, 8))
+
+    let up = (num(v, "uptime_s") ?? 0.0).to_u64()
+    if at[0].1 > 0 { draw_header(mut g, at[0].0, "eta-rx", txt(v, "state"), "  ${txt(v, "name")}  up ${up / 3600}:${two(up / 60 % 60)}:${two(up % 60)}") }
+
+    let (l, r) = columns(mid)
+    let sender = "none paired"
+    if field(v, "peer") is .Some(_) {
+        let name = txt2(v, "peer", "name")
+        sender = if name == "—" { txt2(v, "peer", "address") } else { name }
+        let more = items(v, "senders").len().saturating_sub(1)
+        if more > 0 { sender.push("  (+${more} more paired)") }
+    }
+    let link: Vec<Vec<Span>> = [
+        kv("sender", sender),
+        kv("path", "${txt(v, "interface")} (${txt(v, "binding")})"),
+        kv("DAC", "${txt2(v, "dac", "name")}${if txt2(v, "dac", "output") == "simulated" { "  (simulated)" } else { "" }}"),
+    ]
+    if field(v, "stream") is .Some(_) {
+        link.push(kv("format", "${txt2(v, "stream", "format")} @ ${txt2(v, "stream", "rate")} Hz"))
+        link.push(kv("network", if num2(v, "net", "bytes_per_s") is .Some(b) { "${fixed(b * 8.0 / 1000000.0, 2)} Mbit/s" } else { "—" }))
+    }
+    let a = draw_boxed(mut g, l, "Link")
+    draw_lines(mut g, a, link)
+
+    let (verdict, color) = receiver_verdict(v)
+    let health: Vec<Vec<Span>> = [
+        line(verdict, bold(fg(color))),
+        blank_line(),
+        kv("glitches", "gaps ${txt2(v, "counters", "gaps")}  underruns ${txt2(v, "counters", "underruns")}  late ${txt2(v, "counters", "late")}"),
+    ]
+    if (num2(v, "arrival_us", "count") ?? 0.0) > 0.0 {
+        health.push(timing_line(num2(v, "arrival_us", "p999"), num2(v, "stream", "cycle_us") ?? CYCLE_US))
+    }
+    if receiver_line(v) is .Some(s) { health.push(move s) }   // revision 1.9: in a group
+    if num2(v, "stream", "played_pos") is .Some(p) && num2(v, "stream", "rate") is .Some(rate) && rate > 0.0 {
+        health.push(kv("played", clock((p / rate).to_u64())))
+    }
+    if field(v, "verify") is .Some(vf) {   // --verify: the bit-perfect check
+        let bad = (num(vf, "mismatches") ?? 0.0) > 0.0 || (num(vf, "missing") ?? 0.0) > 0.0
+        let synced = on(vf, "synced")
+        let text = if bad { "NO: ${txt(vf, "mismatches")} mismatched, ${txt(vf, "missing")} missing" }
+            else if synced { "yes, ${txt(vf, "checked")} frames checked" }
+            else { "waiting for the test signal" }
+        health.push([key("bit-perfect"), styled(text, fg(if bad { RED } else if synced { GREEN } else { YELLOW }))])
+    }
+    let h = draw_boxed(mut g, r, "Health")
+    draw_wrapped(mut g, h, health, true)
+
+    let target = num(v, "buffer_ms") ?? 50.0
+    draw_level(mut g, gauge, "Buffer (target ${plain(target)} ms, b to change)", num2(v, "stream", "buffered_ms"), target)
+    draw_history(mut g, spark, app)
+    if at[4].1 > 0 { draw_footer(mut g, at[4].0, app, "q quit  o output  b buffer  p pairing  u unpair") }
+}
+
+/// Plain-language verdict for the sender view: what's happening, and whether it's clean.
+priv fn sender_verdict(v: std.json.Value) -> (str, terminal.Color) {
+    if txt(v, "sender_mode") == "standby" { return ("standby: nothing is sent (s changes the sender mode)", DARK_GRAY) }
+    let state = txt(v, "state")
+    if state == "STREAMING" {
+        let running = if v.get_view("rx") is .Some(rx) { on(rx, "output_running") } else { false }
+        if !running { return ("starting: the receiver is filling its buffer", YELLOW) }
+        let problems = (num2(v, "rx", "gaps") ?? 0.0) + (num2(v, "rx", "underruns") ?? 0.0) + (num(v, "late_cycles") ?? 0.0)
+        if problems == 0.0 { return ("playing, no dropouts", GREEN) }
+        return ("playing, ${fixed(problems, 0)} glitch(es) since this stream started", YELLOW)
+    }
+    if state == "READY" { return ("connected, nothing playing", GREEN) }
+    if state == "PROBING" || state == "OPENING" { return ("opening a stream", YELLOW) }
+    if state == "CLOSING" { return ("stopping", YELLOW) }
+    if state == "DISCOVERING" {
+        if field(v, "paths") is .Some(p) && p.is_array() && p.len() == 0 { return ("no network link: plug in a cable or join Wi-Fi", RED) }
+        return ("looking for the receiver", YELLOW)
+    }
+    if state == "FAULT" { return ("lost the receiver; retrying", RED) }
+    (state, DARK_GRAY)
+}
+
+/// A line under the header.
+pub struct Banner { text: str, style: terminal.Style }
+
+/// The line under the header, if any: the last problem, else a switch to another receiver (SPEC 11.5).
+pub fn banner(v: std.json.Value) -> Option<Banner> {
+    let error = sget(v, "last_error")
+    if error.len() > 0 { return .Some(Banner { text: error, style: terminal.style_fg_bg(WHITE, RED) }) }
+    let old = sget(v, "switched_from")
+    if old.len() > 0 { return .Some(Banner { text: "switched to ${txt(v, "receiver")}: ${old} is gone", style: terminal.style_fg_bg(BLACK, YELLOW) }) }
+    let notice = sget(v, "notice")
+    if notice.len() > 0 { return .Some(Banner { text: notice, style: terminal.style_fg_bg(BLACK, YELLOW) }) }
+    .None
+}
+
+priv fn draw_sender(mut g: terminal.Grid, app: App, v: std.json.Value) {
+    let top = banner(v)
+    let group = members(v)
+    let at = rows(g.rows, [1, if top is .Some(_) { 1u64 } else { 0u64 }, 8, 3, if group.is_empty() { 0u64 } else { group.len() + 2 }])
+    let mid = rect(0, at[2].0, g.cols, at[2].1)
+    let gauge = rect(0, at[3].0, g.cols, at[3].1)
+    let spark = rect(0, at[5].0, g.cols, std.num.min<u64>(at[5].1, 8))
+    let mac = std.os.target() is .MacOs
+
+    let mode = txt(v, "interface_mode")
+    if at[0].1 > 0 { draw_header(mut g, at[0].0, if mac { "etad" } else { "eta-send" }, txt(v, "state"), "  on ${txt(v, "interface")} (${if mode == "auto" { "automatic" } else { mode }})") }
+    if top is .Some(b) && at[1].1 > 0 { draw_line(mut g, 0, at[1].0, g.cols, line(" ⚠ ${b.text}", bold(b.style))) }
+
+    let (l, r) = columns(mid)
+    let source = if field(v, "source") is .Some(s) && s.is_str() { sget(v, "source") } else if on(v, "playing") { "eta play" } else if on(v, "io_running") { "apps" } else { "idle" }
+    let second = kv("source", source)
+    if field(v, "player") is .Some(p) {   // eta play, the bit-perfect player: what and where
+        let index = (num(p, "index") ?? 0.0).to_u64() + (if mac { 0u64 } else { 1u64 })
+        let where = "${index}/${(num(p, "count") ?? 0.0).to_u64()}   ${clock((num(p, "position_s") ?? 0.0).to_u64())} / ${clock((num(p, "duration_s") ?? 0.0).to_u64())}"
+        second = [key(if sget(p, "state") == "paused" { "paused" } else { "playing" }), styled("${sget(p, "track")}  ", bold(PLAIN)), raw(where)]
+    }
+    let link: Vec<Vec<Span>> = [
+        kv("receiver", if on(v, "paired") { "${txt(v, "receiver")}  (${txt(v, "dac")})" } else { "unpaired: press p" }),
+        kv("path", "${txt(v, "interface")}${if on(v, "failover") { ", failover on" } else { "" }}"),
+        move second,
+        [key("format"), raw(format_line(v, txt(v, "wire_format"))), styled(if on(v, "bit_perfect") { "  bit-perfect" } else { "" }, fg(GREEN))],
+    ]
+    if field(v, "driver") is .Some(d) {   // Windows: the ETA speaker driver's ring
+        link.push(kv("driver", "level ${txt(d, "level_ms")} ms, silent ${txt(d, "silent")}, resyncs ${txt(d, "resyncs")}"))
+    }
+    let a = draw_boxed(mut g, l, "Link")
+    draw_lines(mut g, a, link)
+
+    let (verdict, color) = sender_verdict(v)
+    let health: Vec<Vec<Span>> = [
+        line(verdict, bold(fg(color))),
+        blank_line(),
+        kv("glitches", "gaps ${txt2(v, "rx", "gaps")}  underruns ${txt2(v, "rx", "underruns")}  late ${txt(v, "late_cycles")}"),
+        kv("clock", if num(v, "ppm") is .Some(p) { "${signed(p, 1)} ppm vs the DAC" } else { "—" }),
+    ]
+    if v.get_view("rx") is .Some(rx) {
+        let arrival: Vec<f64> = []
+        let any = false
+        for x in items(rx, "arrival_us") {
+            if x.as_f64() is .Some(n) {
+                arrival.push(n)
+                any = any || n != 0.0
+            }
+        }
+        if any { health.push(timing_line(if arrival.len() > 2 { .Some(arrival[2]) } else { Option<f64>.None }, num(v, "cycle_us") ?? CYCLE_US)) }
+    }
+    let h = draw_boxed(mut g, r, "Health")
+    draw_wrapped(mut g, h, health, true)
+
+    let target = num(v, "buffer_ms") ?? 50.0
+    let uneven = if fits(app.buffer_us(), app.cycle_us()) { "" } else { ", ⚠ uneven sends" }
+    draw_level(mut g, gauge, "Buffer at receiver (target ${plain(target)} ms${uneven}, b to change)", num(v, "level_ms"), target)
+    if !group.is_empty() { draw_group(mut g, rect(0, at[4].0, g.cols, at[4].1), group) }
+
+    let keys = if grouping(v) {
+        "q quit  f play files  d defaults  b buffer  o DAC  c cycle  i path  p pairing  g group  u unpair  s sender"
+    } else {
+        "q quit  f play files  d defaults  b buffer  o DAC  c cycle  i path  p pairing  u unpair  s sender"
+    }
+    let row = Option<u64>.None
+    if field(v, "player") is .Some(p) {
+        keys = "q quit  space pause  < > tracks  ← → seek  x stop  f files  d defaults  b buffer  o DAC  c cycle  s sender"
+        row = app.queue_row(p)
+        if row is .Some(i) { draw_playlist(mut g, spark, app.queue, i, sget(p, "error")) }
+    }
+    if row is .None { draw_history(mut g, spark, app) }
+    if at[6].1 > 0 { draw_footer(mut g, at[6].0, app, keys) }
+}
+
+/// The queue, the playing track highlighted and kept in view.
+priv fn draw_playlist(mut g: terminal.Grid, r: Rect, names: Vec<str>, cur: u64, error: str) {
+    let n = r.h.saturating_sub(2)
+    let first = std.num.min<u64>(cur.saturating_sub(n / 3), names.len().saturating_sub(n))
+    let lines: Vec<Vec<Span>> = []
+    for i in first..std.num.min<u64>(names.len(), first + n) {
+        let style = if i == cur { terminal.style_fg_bg(BLACK, GREEN) } else if i < cur { fg(DARK_GRAY) } else { PLAIN }
+        lines.push(line("${if i == cur { "▶" } else { " " }} ${right("${i + 1}", 3)}  ${names[i]}", style))
+    }
+    if error.len() > 0 {
+        if lines.len() == n && n > 1 { let _ = try lines.pop() }
+        lines.push(line(" ${error}", fg(YELLOW)))
+    }
+    let a = draw_boxed(mut g, r, "Playlist (${names.len()} tracks)")
+    draw_lines(mut g, a, lines)
+}
+
+/// "▶ ● " before a row.
+priv fn marks(sel: bool, current: bool, idle: str) -> str { "${if sel { "▶" } else { idle }} ${if current { "●" } else { "○" }} " }
+
+priv fn draw_picker(mut g: terminal.Grid, p: Picker) {
+    let gray = fg(DARK_GRAY)
+    let auto = p.sel == 0
+    let lines: Vec<Vec<Span>> = [[
+        styled(marks(auto, p.mode == "auto", " "), if auto { MARKED } else { PLAIN }),
+        styled(left("Automatic (wired first, then Wi-Fi)", 34), if auto { MARKED } else { PLAIN }),
+    ]]
+    for i in 0..p.items.len() {
+        let it = p.items[i].clone()
+        let wifi = sget(it, "kind") == "wifi"
+        let name = sget(it, "name")
+        let mtu = if it.get_view("mtu") is .Some(m) { m.as_u64() } else { Option<u64>.None }
+        let size = if mtu is .Some(n) { "${n}" } else { "—" }
+        let note = if on(it, "link") { "" } else { " no link" }
+        if on(it, "selected") { note.push(" (in use)") }
+        if wifi { note.push(" experimental") }
+        let sel = p.sel == i + 1
+        let base = if sel { MARKED } else { PLAIN }
+        lines.push([
+            styled(marks(sel, p.mode != "auto" && name == p.mode, " "), base),
+            styled("${left(name, 6)} ${left(sget(it, "label"), 22)} ${left(if wifi { "Wi-Fi" } else { "Ethernet" }, 8)} mtu ${left(size, 5)}", base),
+            styled(note, if sel { base } else { fg(if wifi { YELLOW } else { DARK_GRAY }) }),
+        ])
+    }
+    lines.push(blank_line())
+    let asking = p.confirm is .Some(_)
+    lines.push(if asking { line(WIFI_WARNING.clone(), fg(YELLOW)) } else { line("↑↓ move   Enter select   Esc close", gray) })
+    popup(mut g, 84, lines.len() + (if asking { 4u64 } else { 2u64 }), "Output path", lines)
+}
+
+pub fn draw_default_pick(mut g: terminal.Grid, app: App, sel: u64) {
+    let gray = fg(DARK_GRAY)
+    let cur = app.current_default()
+    let lines: Vec<Vec<Span>> = []
+    for i in 0..DEFAULTS.len() {
+        let base = if i == sel { MARKED } else { PLAIN }
+        lines.push([
+            styled("${marks(i == sel, cur == .Some(i), "·")}${left(DEFAULTS[i].name, 6)}  ${right(ms(DEFAULTS[i].buffer), 3)} ms buffer, ${right(ms(DEFAULTS[i].cycle), 3)} ms sends  ", base),
+            styled(DEFAULTS[i].note.clone(), if i == sel { base } else { gray }),
+        ])
+    }
+    lines.push(line(if cur is .None { "  ● Your own: ${ms(app.buffer_us())} ms buffer, ${ms(app.cycle_setting())} ms sends" } else { "  ○ Your own: set it with b and c" }, gray))
+    lines.push(blank_line())
+    let buffer = DEFAULTS[sel].buffer
+    let cycle = DEFAULTS[sel].cycle
+    for l in move buffer_view(buffer, cycle, app.buffer_min_us(), app.rate(), app.track.level(buffer, cycle)) { lines.push(l) }
+    lines.push(blank_line())
+    lines.push(line("↑↓ move   Enter set (a playing stream restarts)   Esc close", gray))
+    popup(mut g, 92, lines.len() + 2, "Defaults", lines)
+}
+
+pub fn draw_cycle_pick(mut g: terminal.Grid, app: App, sel: u64) {
+    let gray = fg(DARK_GRAY)
+    let cur = app.cycle_setting()
+    let lines: Vec<Vec<Span>> = []
+    for i in 0..CYCLES.len() {
+        let us = CYCLES[i].0
+        let base = if i == sel { MARKED } else { PLAIN }
+        lines.push([
+            styled("${marks(i == sel, us == cur, "·")}${right("${us}", 5)} us  ${right(samples(us, app.rate()), 12)}  ", base),
+            styled(CYCLES[i].1.clone(), if i == sel { base } else { gray }),
+        ])
+    }
+    lines.push(blank_line())
+    let buffer = app.buffer_us()
+    let cycle = CYCLES[sel].0
+    for l in move buffer_view(buffer, cycle, app.buffer_min_us(), app.rate(), app.track.level(buffer, cycle)) { lines.push(l) }
+    lines.push(blank_line())
+    let packets = if app.reply() is .Some(v) { num(v, "packets_per_cycle") ?? 0.0 } else { 0.0 }
+    lines.push(line(if packets > 0.0 { "Now: ${fixed(packets, 0)} packet(s) per cycle. Older receivers take only 500 us; ETA falls back." } else { "Older receivers take only 500 us; ETA falls back to it." }, gray))
+    lines.push(line("↑↓ move   Enter set (a playing stream restarts)   Esc close", gray))
+    popup(mut g, 92, lines.len() + 2, "Send cycle", lines)
+}
+
+pub fn draw_buffer_pick(mut g: terminal.Grid, app: App, sel: u32) {
+    let gray = fg(DARK_GRAY)
+    let cur = app.buffer_us()
+    let min = app.buffer_min_us()
+    let cycle = app.cycle_us()
+    let all = app.buffer_rows(sel)
+    let at: u64 = 0
+    for i in 0..all.len() { if all[i].0 == sel { at = i } }
+    let show = std.num.min<u64>(std.num.max<u64>(g.rows.saturating_sub(15), 3), all.len())   // what the picture and the notes leave
+    let first = std.num.min<u64>(at.saturating_sub(show / 2), all.len() - show)
+    let lines: Vec<Vec<Span>> = []
+    for i in first..first + show {
+        let us = all[i].0
+        let base = if us == sel { MARKED } else { PLAIN }
+        let even = fits(us, cycle)
+        let sends = if even { "${us / cycle} sends" } else { "⚠ uneven" }
+        lines.push([
+            styled("${marks(us == sel, us == cur, "·")}${right(ms(us), 4)} ms  ${right(samples(us, app.rate()), 14)}  ", base),
+            styled("${right(sends, 10)}  ", if us == sel || even { base } else { fg(YELLOW) }),
+            styled(all[i].1.clone(), if us == sel { base } else { gray }),
+        ])
+    }
+    lines.push(blank_line())
+    for l in move buffer_view(sel, cycle, min, app.rate(), app.track.level(sel, cycle)) { lines.push(l) }
+    lines.push(blank_line())
+    lines.push(line("Bigger rides out stalls; smaller is quicker. Down to ${ms(min)} ms here${if min < 10_000 { "; under 10, use a cable." } else { "." }}", gray))
+    lines.push(line("↑↓ move   ←→ one send cycle less or more   Enter set (the stream restarts)   Esc close", gray))
+    popup(mut g, 96, lines.len() + 2, "Buffer level", lines)
+}
+
+priv fn draw_outputs(mut g: terminal.Grid, o: Outputs) {
+    let lines: Vec<Vec<Span>> = []
+    if o.items.is_empty() { lines.push(line("no playback devices found", fg(RED))) }
+    for i in 0..o.items.len() {
+        let sel = i == o.sel
+        let id = sget(o.items[i], "id")
+        let tick = "[·]"   // not a space: wrapping trims those
+        for k in 0..o.ticked.len() { if o.ticked[k] == id { tick = if k == 0 { "[L]" } else { "[${k + 1}]" } } }
+        let used = on(o.items[i], "current") || on(o.items[i], "in_use")
+        let note = if used && on(o.items[i], "leader") { "  (in use, leads)" } else if used { "  (in use)" } else { "" }
+        let base = if sel { MARKED } else { PLAIN }
+        lines.push([
+            styled("${if sel { "▶" } else { "·" }} ${tick} ", base),
+            styled("${left(sget(o.items[i], "name"), 28)} ", base),
+            styled(id, if sel { base } else { fg(DARK_GRAY) }),
+            styled(note, if sel { base } else { fg(GREEN) }),
+        ])
+    }
+    lines.push(blank_line())
+    lines.push(line("↑↓ move   Space tick (≤ 4, first leads)   Enter play on them (stops the stream)   Esc close", fg(DARK_GRAY)))
+    popup(mut g, 96, lines.len() + 2, "Output (DACs)", lines)
+}
+
+pub fn draw_pairing(mut g: terminal.Grid, app: App, p: Pairing) {
+    let gray = fg(DARK_GRAY)
+    let lines: Vec<Vec<Span>> = []
+    match p.peers {
+        .Lost(why) => lines.push(line("peers: ${why}", fg(RED))),
+        .Reply(v) => {
+            let all = items(v, "paired_all").len()
+            if all > 1 {
+                lines.push([styled("paired with  ", gray), styled("${all} senders", fg(GREEN)),
+                    styled(" (up to ${txt(v, "max_paired")}); the first to play has the DAC until it stops", gray)])
+            } else if field(v, "paired") is .Some(d) {
+                let name = sget(d, "name")
+                lines.push([styled("paired with  ", gray), styled(if name.len() == 0 { "(unknown)" } else { name }, fg(GREEN)), styled("  ${sget(d, "id")}", gray)])
+            } else {
+                lines.push(line("not paired", fg(YELLOW)))
+            }
+            lines.push(blank_line())
+            let heard = devices(p.peers)
+            if heard.is_empty() { lines.push(line("(no ${if app.sender() { "receivers" } else { "senders" }} heard in the last 60 s)", gray)) }
+            for d in heard {
+                let sel = d.id == p.sel
+                let base = if sel { MARKED } else { PLAIN }
+                let color = if d.status == "paired" { GREEN } else if d.status == "available" { YELLOW } else if d.status == "refused" { RED } else { GRAY }
+                let ago = if d.last_seen is .Some(s) { "${fixed(s, 0)}s ago" } else { "" }
+                lines.push([
+                    styled(if sel { "▶ " } else { "· " }, base),   // not a space: the popup trims leading whitespace
+                    styled("${cell(if d.name.len() == 0 { "(unknown)" } else { d.name.clone() }, 24)} ${cell(d.detail, 22)} ${cell(d.id, 20)} ", base),
+                    styled(left(d.status, 13), if sel { base } else { fg(color) }),
+                    styled(right(ago, 8), if sel { base } else { gray }),
+                ])
+            }
+        }
+    }
+    lines.push(blank_line())
+    if app.auto_switch() is .Some(yes) { lines.push(line("Move to another receiver by itself when yours is gone: ${if yes { "on" } else { "off" }}   (m to change)", PLAIN)) }
+    let asking = true
+    if p.unpair_one is .Some(id) {
+        lines.push(line("Unpair ${id}? The other paired senders stay. (y/n)", fg(YELLOW)))
+    } else if p.confirm is .Some(_) {
+        lines.push(line("That ${app.other()} is paired with someone else: unpair it there too, or it will keep refusing. Pair anyway? (y/n)", fg(YELLOW)))
+    } else {
+        asking = false
+        if app.msg is .Some(m) { lines.push(line(m.text.clone(), fg(if m.bad { RED } else { GREEN }))) }
+        lines.push(line(if app.sender() { "↑↓ move   Enter pair   u unpair   Esc close" } else { "↑↓ move   Enter pair (or unpair a paired one)   u unpair all   Esc close" }, gray))
+    }
+    lines.push(line(PAIR_NOTE.clone(), gray))
+    popup(mut g, 96, lines.len() + (if asking { 4u64 } else { 2u64 }), "Pairing", lines)
+}
+
+priv fn draw_disconnected(mut g: terminal.Grid, socket: str, why: str) {
+    let h = std.num.min<u64>(7, g.rows)
+    let who = if socket.contains("etad") { "etad" } else if socket.contains("eta-send") { "eta-send" } else { "eta-rx" }
+    let a = draw_boxed(mut g, rect(0, (g.rows - h) / 2, g.cols, h), "eta-tui")
+    draw_centred(mut g, a, [
+        line("not connected: ${why}", fg(YELLOW)),
+        blank_line(),
+        line("Is ${who} running? Socket: ${socket}", PLAIN),
+        line("Retrying.   q quits", PLAIN),
+    ])
+}

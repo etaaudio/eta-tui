@@ -1,0 +1,101 @@
+/// The status socket: one command line out, one JSON line back. Every command, including controls, goes through here.
+/// SPDX-License-Identifier: MIT
+namespace eta_tui
+
+/// Why a command did nothing, in the words the user sees.
+@derive(Eq, Show)
+pub struct Refused { why: str }
+
+pub service Link default Link.Live {
+    fn ask(socket: str, cmd: str) -> std.json.Value fails { Refused };
+}
+
+priv const TIMEOUT_NS: u64 = 1_000_000_000
+
+/// "No such file or directory (os error 2)", as Rust prints one.
+pub fn os_text(e: std.sys.IoError) -> str {
+    let code: i32 = match e.kind {
+        .NotFound => std.os.ENOENT,
+        .Denied => std.os.EACCES,
+        .NotPermitted => std.os.EPERM,
+        .Exists => std.os.EEXIST,
+        .NotDir => std.os.ENOTDIR,
+        .IsDir => std.os.EISDIR,
+        .NotEmpty => std.os.ENOTEMPTY,
+        .Invalid => std.os.EINVAL,
+        .TimedOut => std.os.ETIMEDOUT,
+        .BrokenPipe => std.os.EPIPE,
+        .WouldBlock => std.os.EAGAIN,
+        .UnexpectedEof => return e.kind.message(),
+        .Other(code) => code,
+    }
+    "${e.kind.message()} (os error ${code})"
+}
+
+/// `ok` in a reply decides; without it the reply is a refusal.
+pub fn accept(move v: std.json.Value) -> std.json.Value fails { Refused } {
+    if on(v, "ok") { return move v }
+    let why = "reply without \"ok\": true"
+    if v.get_view("error") is .Some(e) { why = e.as_str() ?? why }
+    fail Refused { why }
+}
+
+pub layer Link.Live: Link needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
+    fn ask(socket: str, cmd: str) -> std.json.Value fails { Refused } {
+        exchange(socket, cmd)?
+    }
+}
+
+priv fn exchange(socket: str, cmd: str) -> std.json.Value needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { Refused } {
+    let fd = try { std.sys.Unix.connect(socket)? } catch {
+        e => fail Refused { why: "${socket}: ${os_text(e)}" },
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let said = "${cmd}\n"
+    try { std.sys.Net.send(fd, said)? } catch {
+        e => fail Refused { why: "write: ${os_text(e)}" },
+    }
+    let got = std.bytes.Bytes.with_capacity(4096)
+    try { read_line(fd, mut got)? } catch {
+        e => fail Refused { why: "read: ${os_text(e)}" },
+    }
+    let v = try { std.json.Value.parse_bytes(got.view_of())? } catch {
+        e => {
+            // serde's wording for the one case a user meets: a sender that closes without an answer
+            if blank(got.view_of()) { fail Refused { why: "bad reply: EOF while parsing a value at line 1 column 0" } }
+            fail Refused { why: "bad reply: ${e}" }
+        }
+    }
+    accept(move v)?
+}
+
+priv fn blank(b: [u8]) -> bool {
+    for c in b { if c != ' ' && c != '\n' && c != '\r' && c != '\t' { return false } }
+    true
+}
+
+/// Up to the first newline or the end, waiting a second at most for each piece.
+priv fn read_line(fd: std.os.Fd, mut got: std.bytes.Bytes) needs { std.sys.Net, std.os.Libc } fails { std.sys.IoError } {
+    loop {
+        let from = got.len()
+        wait_readable(fd)?
+        let n = std.sys.Net.recv(fd, mut got)?
+        if n == 0 { return }
+        for i in from..got.len() { if got.view_of()[i] == '\n' { got.truncate(i); return } }
+    }
+}
+
+priv fn wait_readable(fd: std.os.Fd) needs { std.os.Libc } fails { std.sys.IoError } {
+    let raw = fd.borrow().raw_fd()
+    let end = std.perf.now_ns() + TIMEOUT_NS
+    loop {
+        let now = std.perf.now_ns()
+        if now >= end { fail std.sys.io_of(std.os.EAGAIN, "") }
+        let batch = std.os.poll_batch(raw, std.os.POLLIN)
+        let ms = ((end - now + 999_999) / 1_000_000).to_i32()
+        let n = try { std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), ms)? } catch {
+            std.os.Errno { code } => if code == std.os.EINTR { continue } else { fail std.sys.io_of(code, "") },
+        }
+        if n > 0 { return }
+    }
+}

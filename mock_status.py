@@ -10,8 +10,13 @@ reports a fake NOT_PAIRED error so that path can be exercised. `unpair` clears i
 Sender role: `group a,b` (revision 1.9) sets the receivers to play to in sync; `group` alone, one receiver.
 Both roles: `peers`, `pair <id>`, `unpair`; pairing the `refused` device fails, to
 exercise that path.
+For comparing two clients (tools/parity.py, bench/bench.py):
+  --freeze <s>     every reply is as <s> seconds after the start, without the random part
+  --set <json>     fields to put over the status reply, e.g. '{"state": "IDLE", "stream": null}'
+  --stamps <file>  on SIGTERM, write the time of every status reply sent (monotonic ns, one per line)
+  --count          every status reply shows its number in the device's name, so no two screens are the same
 """
-import json, math, os, random, socket, sys, time
+import json, math, os, random, signal, socket, sys, time
 
 args = sys.argv[1:]
 role = "receiver"
@@ -19,6 +24,16 @@ if "--role" in args:
     i = args.index("--role")
     role = args[i + 1]
     del args[i:i + 2]
+options = {}
+for name in ("--freeze", "--set", "--stamps"):
+    if name in args:
+        i = args.index(name)
+        options[name] = args[i + 1]
+        del args[i:i + 2]
+count = "--count" in args
+if count:
+    args.remove("--count")
+replies = 0
 path = args[0] if args else ("/tmp/etad.sock" if role == "sender" else "/tmp/eta-rx.sock")
 if os.path.exists(path):
     os.unlink(path)
@@ -26,6 +41,23 @@ srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 srv.bind(path)
 srv.listen(4)
 t0 = time.monotonic()
+clock = time.monotonic
+uniform = random.uniform
+if "--freeze" in options:
+    clock = lambda: t0 + float(options["--freeze"])
+    uniform = lambda a, b: a + 0.3 * (b - a)
+over = json.loads(options.get("--set", "{}"))
+stamps = []
+
+
+def save_stamps(*_):
+    with open(options["--stamps"], "w") as f:
+        f.writelines(f"{t}\n" for t in stamps)
+    os._exit(0)
+
+
+if "--stamps" in options:
+    signal.signal(signal.SIGTERM, save_stamps)
 print(f"mock {role} status on {path}")
 
 IFACES = [
@@ -89,7 +121,7 @@ def pair_cmd(cmd):
 
 
 def receiver_status():
-    t = time.monotonic() - t0
+    t = clock() - t0
     rate = 96000
     played = int(t * rate)
     packets = int(t * 2000)
@@ -102,10 +134,10 @@ def receiver_status():
             "generation": 52573, "format": "S24_3LE", "rate": rate, "max_packet": 1500,
             "packets_per_cycle": 1, "played_pos": played, "committed_pos": played + 882,
             "output_delay_frames": 882, "ring_level_frames": 1323,
-            "buffered_ms": round(50 + 3 * math.sin(t / 3) + random.uniform(-0.5, 0.5), 2),
+            "buffered_ms": round(50 + 3 * math.sin(t / 3) + uniform(-0.5, 0.5), 2),
             "output_running": True,
         },
-        "net": {"packets_per_s": 2000.0, "bytes_per_s": round(400000 + random.uniform(-2000, 2000), 1)},
+        "net": {"packets_per_s": 2000.0, "bytes_per_s": round(400000 + uniform(-2000, 2000), 1)},
         "counters": {
             "packets": packets, "bytes": packets * 200, "gaps": int(t // 60), "late": 0, "too_far": 0,
             "underruns": 0, "sw_timestamps": packets, "wrong_generation": 0, "missing_cycles": int(t // 20),
@@ -114,13 +146,13 @@ def receiver_status():
         "write_us": {"p50": 500, "p99": 500, "p999": 510, "max": 520, "count": packets},
         "verify": {"synced": True, "checked": played, "mismatches": 0, "missing": 0},
         "sync": {"role": "follower", "lag_ns": 51200000, "slips": int(t * 4), "target_ns": 51200000 + 9000,
-                 "error_ns": int(random.uniform(-40000, 40000))},
+                 "error_ns": int(uniform(-40000, 40000))},
         "future_field": "clients must ignore this",
     }
 
 
 def sender_status():
-    t = time.monotonic() - t0
+    t = clock() - t0
     ok = not sender["error"]
     st = {
         "ok": True, "version": 1, "role": "sender",
@@ -147,7 +179,7 @@ def sender_status():
     st["group"] = None if not group else [
         {"select": g, "id": "a1b2c3d4e5f6071%d" % i, "name": g, "dac": "USB Audio DAC",
          "state": "STREAMING" if i < 2 else "DISCOVERING", "role": "leader" if i == 0 else "follower" if i < 2 else "waiting",
-         "lag_ms": 51.2 if i < 2 else None, "sync_error_us": 0 if i == 0 else round(random.uniform(-60, 60), 1) if i < 2 else None,
+         "lag_ms": 51.2 if i < 2 else None, "sync_error_us": 0 if i == 0 else round(uniform(-60, 60), 1) if i < 2 else None,
          "slips": 0 if i == 0 else int(t * 4), "gaps": 0, "underruns": 0,
          "last_error": None if i < 2 else "busy: another sender has it"}
         for i, g in enumerate(group)]
@@ -160,7 +192,7 @@ def handle(cmd):
         return r
     if role == "receiver":
         if cmd == "status":
-            return receiver_status()
+            return dict(receiver_status(), **over)
         if cmd == "outputs":   # the DAC picker (o)
             return {"ok": True, "current": "hw:CARD=DAC,DEV=0", "dac": "USB Audio DAC", "outputs": [
                 {"id": "hw:CARD=DAC,DEV=0", "name": "USB Audio DAC", "card": 2, "current": True, "in_use": True, "leader": True},
@@ -170,7 +202,7 @@ def handle(cmd):
             return {"ok": True}
         return {"ok": False, "error": "unknown command"}
     if cmd == "status":
-        return sender_status()
+        return dict(sender_status(), **over)
     if cmd == "group" or cmd.startswith("group "):
         group[:] = [x.strip() for x in cmd[6:].split(",") if x.strip()]
         return {"ok": True}
@@ -198,4 +230,11 @@ while True:
     c, _ = srv.accept()
     with c:
         cmd = c.makefile().readline().strip()
-        c.sendall((json.dumps(handle(cmd)) + "\n").encode())
+        answer = handle(cmd)
+        if count and cmd == "status":
+            replies += 1
+            answer["name" if role == "receiver" else "receiver"] = f"eta-rx {replies:06}"
+        reply = (json.dumps(answer) + "\n").encode()
+        if cmd == "status" and "--stamps" in options:
+            stamps.append(time.monotonic_ns())
+        c.sendall(reply)
