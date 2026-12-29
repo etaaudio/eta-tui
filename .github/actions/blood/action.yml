@@ -12,7 +12,7 @@ runs:
           curl -fsSL --retry 3 "$base/blood-0.0.26-windows-x86_64.zip" -o "$zip"
           curl -fsSL --retry 3 "$base/SHA256SUMS.txt" -o "$RUNNER_TEMP/SHA256SUMS.txt"
           want=$(awk '/blood-0.0.26-windows-x86_64.zip/ { print tolower($1); exit }' "$RUNNER_TEMP/SHA256SUMS.txt" | tr -d '\r')
-          got=$(sha256sum "$zip" | awk '{ print tolower($1) }' | tr -d '\r')
+          got=$(python -c "import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest())" "$zip")
           echo "Blood zip SHA-256 want=$want got=$got"
           if [ "$got" != "$want" ]; then
             echo "Blood zip SHA-256 mismatch"
