@@ -10,7 +10,6 @@ A `-fast` binary asks for the status every 5 ms, not every 200 ms: one constant,
 Sides alternate, run by run. A run that drew too few updates, or showed an error screen, stops the benchmark.
 """
 import ctypes, fcntl, json, os, platform, pty, re, select, shutil, signal, statistics, struct, subprocess, sys, tempfile, termios, threading, time
-from concurrent.futures import ThreadPoolExecutor
 
 # Crossterm reads NO_COLOR once. With it set, ratatui writes CSI ; m after bold, which resets the attribute.
 os.environ.pop("NO_COLOR", None)
@@ -76,7 +75,7 @@ def build(out, rounds):
     for f in (f"{rust}/src/main.rs", f"{blood}/view.blood"):
         edit(f, f"Retrying{'!' * rounds}.", "Retrying.")
 
-    # The rest isn't timed: both compilers at once.
+    # The rest isn't timed.
     def rust_builds(suffix):
         cargo(f"{out}/rt")
         shutil.copy(f"{out}/rt/release/eta-tui", f"{out}/rust{suffix}")
@@ -88,9 +87,8 @@ def build(out, rounds):
         bloodc(f"{out}/blood-lto{suffix}", f"{out}/bc", "--lto", "thin")
 
     def both(suffix):
-        with ThreadPoolExecutor() as pool:
-            for job in [pool.submit(f, suffix) for f in (rust_builds, blood_builds)]:
-                job.result()
+        rust_builds(suffix)
+        blood_builds(suffix)
 
     both("")
 
@@ -298,7 +296,7 @@ def run(d, out, scale):
     raw["first frame"] = alternate(SIDES, rounds(30), lambda s: measure_first_frame(f"{d}/{s}", m.path))
     m.stop()
     say("many updates")
-    raw["fast, receiver"] = alternate(SIDES, rounds(7), lambda s: measure_fast(f"{d}/{s}-fast", 5, "receiver"))
+    raw["fast, receiver"] = alternate(SIDES, rounds(5), lambda s: measure_fast(f"{d}/{s}-fast", 5, "receiver"))
     raw["fast, sender"] = alternate(SIDES[:2], rounds(5), lambda s: measure_fast(f"{d}/{s}-fast", 5, "sender"))
     raw["poll only"] = alternate(SIDES[:2], rounds(5), lambda s: measure_poll_only(f"{d}/{s}-fast", 3))
     say("idle")
