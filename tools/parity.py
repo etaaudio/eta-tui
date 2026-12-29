@@ -156,6 +156,8 @@ class Term:
             time.sleep(0.05)   # until the size is set
             os.chdir(self.mock.dir)   # both show the same socket path
             os.execve(exe, [exe, "--socket", "rx.sock"], {**os.environ, "TERM": "xterm-256color", **env})
+        # Else the other program of the pair holds this terminal open, and on macOS a killed one stays until it closes.
+        os.set_inheritable(self.fd, False)
         self.resize(cols, rows)
 
     def resize(self, cols, rows):
@@ -191,7 +193,7 @@ class Term:
         return out
 
     def end(self):
-        # Closed before the wait: on macOS a killed program stays until its unread output is gone.
+        # Closed before the wait: on macOS a killed program stays while its output is unread.
         os.kill(self.pid, signal.SIGKILL)
         os.close(self.fd)
         os.waitpid(self.pid, 0)
