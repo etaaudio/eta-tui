@@ -21,7 +21,7 @@ runs:
           dest="$RUNNER_TEMP/blood-026"
           rm -rf "$dest"
           mkdir -p "$dest"
-          unzip -q "$zip" -d "$dest"
+          python -c "import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" "$zip" "$dest"
           exe=$(find "$dest" -name blood.exe -print -quit)
           if [ -z "$exe" ]; then
             echo "blood.exe not found in the Windows archive"
