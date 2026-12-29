@@ -10,6 +10,10 @@ screen:  both run in a terminal at several sizes, get the same keys, and must sh
 """
 import atexit, faulthandler, fcntl, itertools, json, multiprocessing, os, pty, select, shutil, signal, struct, subprocess, sys, tempfile, termios, time
 
+# Crossterm reads NO_COLOR once. With it set, ratatui writes CSI ; m after bold, which resets the attribute.
+os.environ.pop("NO_COLOR", None)
+os.environ.pop("FORCE_COLOR", None)
+
 # On macOS "play" runs `eta play`. A real one must never be reached from here: this one always fails.
 STUB = tempfile.mkdtemp(prefix="eta-parity-stub-")
 atexit.register(shutil.rmtree, STUB, ignore_errors=True)
