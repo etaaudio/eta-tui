@@ -27,3 +27,6 @@ jobs:
         run: |
           python3 -m venv /tmp/venv && /tmp/venv/bin/pip install --quiet pyte==0.8.2
           /tmp/venv/bin/python tools/parity.py rust/target/release/eta-tui ./eta-tui-blood
+      - name: Remove what a stopped comparison leaves
+        if: always()
+        run: rm -rf /tmp/eta-parity-*

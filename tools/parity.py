@@ -8,7 +8,15 @@ text:    the output, exit code and SVG (which holds every colour) of the one-fra
 screen:  both run in a terminal at several sizes, get the same keys, and must show the same cells and colours after
          each one (needs `pip install pyte`). The history bars are left out: their number depends on when each started.
 """
-import fcntl, itertools, json, multiprocessing, os, pty, select, shutil, signal, struct, subprocess, sys, tempfile, termios, time
+import atexit, faulthandler, fcntl, itertools, json, multiprocessing, os, pty, select, shutil, signal, struct, subprocess, sys, tempfile, termios, time
+
+# On macOS "play" runs `eta play`. A real one must never be reached from here: this one always fails.
+STUB = tempfile.mkdtemp(prefix="eta-parity-stub-")
+atexit.register(shutil.rmtree, STUB, ignore_errors=True)
+with open(f"{STUB}/eta", "w") as f:
+    f.write("#!/bin/sh\necho 'no eta in this comparison' >&2\nexit 1\n")
+os.chmod(f"{STUB}/eta", 0o755)
+os.environ["PATH"] = f"{STUB}:/usr/bin:/bin"
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VIEWS = ["--once", "--once-pairing", "--once-outputs", "--once-buffer", "--once-cycle", "--once-group", "--once-picker"]
@@ -42,7 +50,7 @@ SENDER = [
 
 class Mock:
     def __init__(self, role, over=None, freeze="75"):
-        self.dir = tempfile.mkdtemp(prefix="eta-", dir="/tmp")
+        self.dir = tempfile.mkdtemp(prefix="eta-parity-", dir="/tmp")
         self.path = f"{self.dir}/rx.sock"
         self.p = subprocess.Popen([sys.executable, f"{HERE}/mock_status.py", "--role", role, "--freeze", freeze, "--set", json.dumps(over or {}), self.path], stdout=subprocess.DEVNULL)
         while not os.path.exists(self.path):
@@ -94,7 +102,7 @@ def text(bins):
                 same(" ".join(args), [run(e, ["--socket", m.path, *args]) for e in bins])
         for args in (["--what"], ["--socket"], ["--wait", "x"], ["play"], ["--socket", "/nowhere/eta.sock", "--once"], ["--socket", "/nowhere/eta.sock", "group"], ["--socket", "/nowhere/etad.sock", "play", d]):
             same(" ".join(args).replace(d, "<empty folder>"), [run(e, args) for e in bins])
-    print(f"text: {n} compared, {bad} different")
+    print(f"text: {n} compared, {bad} different", flush=True)
     return bad
 
 
@@ -183,12 +191,10 @@ class Term:
         return out
 
     def end(self):
-        try:
-            os.kill(self.pid, signal.SIGKILL)
-            os.waitpid(self.pid, 0)
-        except (ProcessLookupError, ChildProcessError):
-            pass
+        # Closed before the wait: on macOS a killed program stays until its unread output is gone.
+        os.kill(self.pid, signal.SIGKILL)
         os.close(self.fd)
+        os.waitpid(self.pid, 0)
         self.mock.__exit__()
 
 
@@ -211,14 +217,15 @@ def screen(bins):
         runs += [(role, c, r, over, ["p", "\x1b", "b"], {}) for role in ("sender", "receiver") for over in ({}, {"last_error": "busy: another sender has it"})
                  for c, r in ((40, 12), (60, 15), (20, 6), (200, 60), (79, 17), (97, 21))]
         runs += [("sender", 100, 24, {}, ["b"], {"COLORTERM": "truecolor"}), ("sender", 100, 24, {"player": {"track": LONG, "index": 0, "count": 1}}, ["resize", "resize"], {})]
-        with multiprocessing.Pool(2 * os.cpu_count()) as pool:
-            results = pool.starmap(one_screen, [(bins, home, *r) for r in runs], chunksize=1)
+        with multiprocessing.Pool(min(8, 2 * os.cpu_count())) as pool:
+            results = pool.starmap_async(one_screen, [(bins, home, *r) for r in runs], chunksize=1).get(240)
     n, bad = sum(r[0] for r in results), sum(r[1] for r in results)
-    print(f"screen: {len(runs)} terminals, {n} screens compared, {bad} different")
+    print(f"screen: {len(runs)} terminals, {n} screens compared, {bad} different", flush=True)
     return bad
 
 
 def one_screen(bins, home, role, cols, rows, over, keys, env):
+    faulthandler.dump_traceback_later(60, exit=True)   # stuck: say where
     n, bad = 0, 0
     pair = [Term(e, role, cols, rows, over, {"HOME": home, **env}) for e in bins]
     try:
@@ -246,6 +253,7 @@ def one_screen(bins, home, role, cols, rows, over, keys, env):
     finally:
         for t in pair:
             t.end()
+        faulthandler.cancel_dump_traceback_later()
     return n, bad
 
 
@@ -253,5 +261,6 @@ if __name__ == "__main__":
     if len(sys.argv) < 3:
         sys.exit(__doc__)
     bins = [os.path.abspath(p) for p in sys.argv[1:3]]
+    faulthandler.dump_traceback_later(300, exit=True)
     which = sys.argv[3:] or ["text", "screen"]
     sys.exit(1 if sum({"text": text, "screen": screen}[w](bins) for w in which) else 0)
